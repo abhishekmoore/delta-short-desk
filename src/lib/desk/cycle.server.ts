@@ -1,9 +1,10 @@
 import { executeDeskCycle } from "./cycle.ts";
 import { fetchCandles, fetchProducts, fetchTickers } from "./delta.ts";
 import { emptyRuntime, assessHealth, isOperationalReason } from "./health.ts";
-import { assessTrial } from "./live/gate.ts";
+import { assessTrial, type TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { auditLive, loadTrial } from "./live/persist.ts";
+import { liveFollowUp } from "./live/safety.ts";
 import { freshAccount } from "./paper.ts";
 import { indexSpecs } from "./specs.ts";
 import { clearHaltFlag, loadBook, loadRuntime, loadSnapshot, saveCycle } from "./store.ts";
@@ -71,34 +72,58 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
   const config = resolveConfig(process.env);
   const runtime = await loadRuntime().catch(() => emptyRuntime());
   const now = Date.now();
-  const trial = await loadTrial().catch(() => null);
+  let trial: TrialRow | null = null;
+  let trialLoaded = true;
+  try {
+    trial = await loadTrial();
+  } catch {
+    trialLoaded = false;
+    await auditLive("live-error", {
+      message: "Database unavailable. No new entry. Exchange management retries when the trial row can be read.",
+    }).catch(() => undefined);
+  }
   const gate = assessTrial({
     unlock: process.env.DESK_LIVE_UNLOCK,
     trial,
     now,
     killed: trial?.killedAt != null,
   });
-  const view = await executeDeskCycle({
-    config,
-    now,
-    allowDiscovery,
-    runtime,
-    paperFill: gate.paperFill,
-    loadBook: () => loadBook(config.startingEquity),
-    save: (book, nextView, next) => saveCycle(book, nextView, next),
-    fetchTickers: () => fetchTickers(config.apiBase),
-    fetchSpecs: async () => {
-      const stamped = Date.now();
-      if (specCache && stamped - specCache.at < 10 * 60_000) return indexSpecs(specCache.rows, config.maxLeverage);
-      const rows = await fetchProducts(config.apiBase);
-      specCache = { at: stamped, rows };
-      return indexSpecs(rows, config.maxLeverage);
-    },
-    loadCandles: (symbol, resolution) => fetchCandles(config.apiBase, symbol, resolution, Date.now()),
+  let view: DeskView;
+  let signalFailed = false;
+  try {
+    view = await executeDeskCycle({
+      config,
+      now,
+      allowDiscovery,
+      runtime,
+      paperFill: gate.paperFill,
+      loadBook: () => loadBook(config.startingEquity),
+      save: (book, nextView, next) => saveCycle(book, nextView, next),
+      fetchTickers: () => fetchTickers(config.apiBase),
+      fetchSpecs: async () => {
+        const stamped = Date.now();
+        if (specCache && stamped - specCache.at < 10 * 60_000) return indexSpecs(specCache.rows, config.maxLeverage);
+        const rows = await fetchProducts(config.apiBase);
+        specCache = { at: stamped, rows };
+        return indexSpecs(rows, config.maxLeverage);
+      },
+      loadCandles: (symbol, resolution) => fetchCandles(config.apiBase, symbol, resolution, Date.now()),
+    });
+  } catch {
+    signalFailed = true;
+    await auditLive("live-error", {
+      message: "Signal pipeline failed. No new entry. Exchange positions are still reconciled.",
+    }).catch(() => undefined);
+    view = await readSnapshot().catch(() => coldView(config, runtime));
+  }
+  const follow = liveFollowUp({
+    signalFailed,
+    trialLoaded,
+    manageExchange: gate.manageExchange,
   });
-  if (gate.manageExchange && trial) {
+  if (follow.runExchange && trial) {
     try {
-      await maybeRunLive({ view, trial, now });
+      await maybeRunLive({ view, trial, now, blockNewEntries: follow.blockNewEntries });
     } catch (error) {
       await auditLive("live-error", {
         message: error instanceof Error ? error.message : "Live pass failed. No further order was sent by this cycle.",

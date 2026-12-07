@@ -12,6 +12,7 @@ import {
 } from "./reconcile.ts";
 import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { DAILY_LOSS_FRACTION, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
+import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { selectInrFuturesWallet } from "./wallet.ts";
 
 export const ORDER_LIST_QUERY = "states=open,pending&page_size=100";
@@ -87,6 +88,7 @@ export type LiveReport = {
   unrealizedPnlUsd: number | null;
   positionSymbol: string | null;
   positionSize: number | null;
+  positionConfirmed: boolean;
   position: ExchangePosition | null;
 };
 
@@ -198,6 +200,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   let bookAlert: string | null = null;
   let bookOpenPnl: number | null = null;
   let walletLossInr: number | null = null;
+  let sawPositions = false;
   const report = (patch: Partial<LiveReport> & { status: string; error?: string | null }): LiveReport => {
     const position = patch.position ?? null;
     return {
@@ -222,7 +225,8 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       realizedPnlUsd: null,
       unrealizedPnlUsd: null,
       positionSymbol: patch.positionSymbol ?? position?.symbol ?? null,
-      positionSize: patch.positionSize ?? position?.size ?? null,
+      positionSize: patch.positionSize !== undefined ? patch.positionSize : (position?.size ?? (sawPositions ? 0 : null)),
+      positionConfirmed: patch.positionConfirmed ?? sawPositions,
       position,
     };
   };
@@ -245,6 +249,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   const positions = asList(await call({ method: "GET", path: "/v2/positions/margined" }))
     .map(parsePosition)
     .filter((row): row is ExchangePosition => row != null);
+  sawPositions = true;
   const marked = openLoss(positions, intent.armedAvailableInr);
   bookOpenPnl = marked.value;
   if (marked.alert) bookAlert = marked.alert;
@@ -267,47 +272,114 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   const entryId = intent.symbol ? clientOrderId(intent.trialId, intent.symbol, intent.cycleBucket, "entry") : null;
   const state = reconcile({ positions, orders, entryClientId: entryId });
 
-  const confirmFlat = async (productId: number): Promise<boolean> => {
-    const size = signedSize(await call({ method: "GET", path: "/v2/positions", query: `product_id=${productId}` }));
-    return size === 0;
+  const stopHint = (position: ExchangePosition): number | null => {
+    if (intent.symbol === position.symbol && intent.stopUsd && intent.stopUsd > 0) return intent.stopUsd;
+    if (intent.heldSymbol === position.symbol && intent.heldStopUsd && intent.heldStopUsd > 0) return intent.heldStopUsd;
+    return null;
   };
 
-  const coverLimit = (position: ExchangePosition): number | null => {
-    const basis = position.entryPrice ?? intent.entryUsd;
-    if (!(basis && basis > 0)) return null;
-    const fromEntry = basis * (1 + Math.max(intent.slippageBps, 100) / 10_000);
-    const stopPrice =
-      intent.symbol === position.symbol && intent.stopUsd && intent.stopUsd > fromEntry
-        ? intent.stopUsd
-        : intent.heldSymbol === position.symbol && intent.heldStopUsd && intent.heldStopUsd > fromEntry
-          ? intent.heldStopUsd
-          : null;
-    const fromStop = stopPrice ? stopPrice * (1 + Math.min(intent.slippageBps, 100) / 10_000) : fromEntry;
-    return Math.max(fromEntry, fromStop);
+  const readBook = async (): Promise<{ ok: true; truncated: boolean; orders: RestingOrder[] } | { ok: false; truncated: false; orders: [] }> => {
+    try {
+      const rows = asList(await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }));
+      if (rows.length >= 100) return { ok: true, truncated: true, orders: [] };
+      return {
+        ok: true,
+        truncated: false,
+        orders: rows.map(parseOrder).filter((row): row is RestingOrder => row != null),
+      };
+    } catch {
+      return { ok: false, truncated: false, orders: [] };
+    }
   };
 
-  const emergencyClose = async (position: ExchangePosition): Promise<"closed" | "open"> => {
-    const limit = coverLimit(position);
-    if (!limit) return "open";
+  const readSigned = async (productId: number): Promise<number | "unknown"> => {
+    try {
+      const size = signedSize(await call({ method: "GET", path: "/v2/positions", query: `product_id=${productId}` }));
+      return size == null ? "unknown" : size;
+    } catch {
+      return "unknown";
+    }
+  };
+
+  const readExposure = async (
+    productId: number,
+  ): Promise<{ size: number; mark: number | null; entry: number | null } | "flat" | "unknown"> => {
+    try {
+      const body = await call({ method: "GET", path: "/v2/positions", query: `product_id=${productId}` });
+      const size = signedSize(body);
+      if (size == null) return "unknown";
+      if (size === 0) return "flat";
+      const row = Array.isArray(body)
+        ? body.find((item) => {
+            const parsed = parsePosition(item);
+            return parsed?.productId === productId;
+          })
+        : body;
+      const parsed = parsePosition(row);
+      return { size, mark: parsed?.markPrice ?? null, entry: parsed?.entryPrice ?? null };
+    } catch {
+      return "unknown";
+    }
+  };
+
+  /**
+   * Reduce-only limit IOC. Not a market order and not a liquidation.
+   * Before every attempt the position size is read again. A timeout does not
+   * justify another order until that read returns. A resting reduce-only buy
+   * blocks a duplicate. After three attempts an open size stays UNPROTECTED.
+   */
+  const emergencyClose = async (
+    position: ExchangePosition,
+  ): Promise<{ state: "closed" | "open"; remaining: number | null }> => {
+    let remaining: number | null = position.size;
+    let entry = position.entryPrice;
+    let mark = position.markPrice;
     for (let attempt = 1; attempt <= KILL_ATTEMPTS; attempt += 1) {
+      const seen = await readExposure(position.productId);
+      if (seen === "unknown") return { state: "open", remaining };
+      if (seen === "flat") return { state: "closed", remaining: 0 };
+      if (seen.size > 0) return { state: "open", remaining: seen.size };
+      remaining = seen.size;
+      if (seen.entry != null) entry = seen.entry;
+      if (seen.mark != null) mark = seen.mark;
+      const book = await readBook();
+      if (!book.ok || book.truncated) return { state: "open", remaining };
+      if (closeAlreadyWorking(book.orders, position.productId)) continue;
+      const priced = coverLimitPrice({
+        attempt,
+        entryUsd: entry,
+        stopUsd: stopHint(position),
+        markUsd: mark,
+        slippageBps: intent.slippageBps,
+      });
+      if (priced == null) return { state: "open", remaining };
       try {
         await call({
           method: "POST",
           path: "/v2/orders",
           body: flattenOrder({
             productId: position.productId,
-            qty: Math.abs(position.size),
-            limitPrice: priceString(limit, intent.tickSize),
+            qty: Math.abs(seen.size),
+            limitPrice: priceString(priced, intent.tickSize),
             clientOrderId: clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "flat", attempt),
           }),
         });
       } catch {
-        // A rejected cover is not a flat position. The next attempt, then the position read, decides.
+        // Timeout or rejection. The next loop reads the exchange before sending anything else.
       }
-      if (await confirmFlat(position.productId)) return "closed";
+      const after = await readExposure(position.productId);
+      if (after === "flat") return { state: "closed", remaining: 0 };
+      if (after !== "unknown") {
+        remaining = after.size;
+        if (after.entry != null) entry = after.entry;
+        if (after.mark != null) mark = after.mark;
+      }
     }
-    return "open";
+    return { state: "open", remaining };
   };
+
+  const unprotectedAlert = (remaining: number | null): string =>
+    `UNPROTECTED: reduce-only IOC attempts did not flatten the short. Remaining size ${remaining ?? "unknown"}. CRITICAL: automatic closure failed. Human intervention required. This is not a liquidation. The next cycle will retry.`;
 
   const closeReport = async (
     position: ExchangePosition,
@@ -315,7 +387,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     openText: string,
   ): Promise<LiveReport> => {
     const closed = await emergencyClose(position);
-    if (closed === "closed") {
+    if (closed.state === "closed") {
       return report({
         status: "flattened",
         error: closedText,
@@ -329,69 +401,156 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     return report({
       status: "unprotected",
       error: openText,
-      alert: "UNPROTECTED: reduce-only IOC attempts did not flatten the short. The exchange still shows a position. The next cycle will retry.",
+      alert: unprotectedAlert(closed.remaining),
       walletAvailableInr: wallet.available,
       marginMode,
       position,
+      positionSize: closed.remaining ?? position.size,
+      positionSymbol: position.symbol,
     });
   };
 
-  if (state.action === "halt-position") {
-    let stillOpen = false;
-    for (const position of positions) {
-      if ((await emergencyClose(position)) !== "closed") stillOpen = true;
+  const confirmStop = async (
+    position: { productId: number; size: number; symbol: string },
+  ): Promise<"covered" | "absent" | "unknown"> => {
+    const first = await readBook();
+    if (first.ok && !first.truncated && first.orders.some((order) => stopCoversPosition(order, position))) return "covered";
+    if (first.truncated) return "unknown";
+    const stopId = clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
+    try {
+      const parsed = parseOrder(await call({ method: "GET", path: `/v2/orders/client_order_id/${stopId}` }));
+      if (parsed && stopCoversPosition(parsed, position)) return "covered";
+    } catch {
+      if (!first.ok) return "unknown";
     }
+    const second = await readBook();
+    if (second.ok && !second.truncated && second.orders.some((order) => stopCoversPosition(order, position))) return "covered";
+    if (!first.ok && !second.ok) return "unknown";
+    if (second.truncated) return "unknown";
+    return "absent";
+  };
+
+  const ensureStop = async (
+    position: ExchangePosition,
+    stopUsd: number,
+  ): Promise<"covered" | "absent" | "unknown"> => {
+    try {
+      await call({
+        method: "POST",
+        path: "/v2/orders",
+        body: protectionOrder({
+          productId: position.productId,
+          qty: Math.abs(position.size),
+          stopPrice: priceString(stopUsd, intent.tickSize),
+          limitPrice: priceString(stopUsd * (1 + intent.slippageBps / 10_000), intent.tickSize),
+          kind: "stop_loss_order",
+          clientOrderId: clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop"),
+        }),
+      });
+    } catch {
+      // A timeout is not a rejection. confirmStop reads the book before any other order.
+    }
+    return confirmStop(position);
+  };
+
+  const finishProtection = async (
+    position: ExchangePosition,
+    outcome: "covered" | "absent" | "unknown",
+    coveredStatus: "protected" | "stop-restored",
+    extra: Partial<LiveReport> = {},
+  ): Promise<LiveReport> => {
+    if (outcome === "covered") {
+      return report({
+        ...extra,
+        status: coveredStatus,
+        walletAvailableInr: wallet.available,
+        marginMode,
+        position,
+        positionSize: position.size,
+        positionSymbol: position.symbol,
+      });
+    }
+    if (outcome === "unknown") {
+      return report({
+        ...extra,
+        status: "unprotected",
+        error: "Stop confirmation could not be read. No second stop and no close were sent.",
+        alert: `UNPROTECTED: stop outcome is unknown. Remaining size ${position.size}. CRITICAL: human intervention required. The next cycle will retry.`,
+        walletAvailableInr: wallet.available,
+        marginMode,
+        position,
+        positionSize: position.size,
+        positionSymbol: position.symbol,
+      });
+    }
+    return closeReport(
+      position,
+      "Stop was not confirmed for the filled size. The short was then confirmed flat.",
+      "Stop was not confirmed for the filled size, and the short is still open.",
+    );
+  };
+
+  const flattenOpen = async (open: ExchangePosition[], closedText: string): Promise<LiveReport> => {
+    const leftovers: { symbol: string; size: number }[] = [];
+    for (const position of open) {
+      const closed = await emergencyClose(position);
+      if (closed.state !== "closed") leftovers.push({ symbol: position.symbol, size: closed.remaining ?? position.size });
+    }
+    if (leftovers.length === 0) {
+      return report({
+        status: "flattened",
+        error: closedText,
+        alert: null,
+        walletAvailableInr: wallet.available,
+        marginMode,
+        positionSize: 0,
+        positionSymbol: null,
+        position: null,
+      });
+    }
+    const summary = leftovers.map((row) => `${row.symbol} ${row.size}`).join(", ");
     return report({
-      status: stillOpen ? "unprotected" : "flattened",
-      error: state.reason,
-      alert: stillOpen ? "UNPROTECTED: account position was not confirmed flat. The next cycle will retry." : null,
+      status: "unprotected",
+      error: `Open exposure remains after reduce-only IOC attempts: ${summary}.`,
+      alert: `UNPROTECTED: remaining ${summary}. CRITICAL: automatic closure failed. Human intervention required. This is not a liquidation. The next cycle will retry.`,
       walletAvailableInr: wallet.available,
       marginMode,
-      position: positions[0] ?? null,
-      positionSize: stillOpen ? (positions[0]?.size ?? null) : 0,
+      position: open[0] ?? null,
+      positionSymbol: leftovers.map((row) => row.symbol).join(","),
+      positionSize: leftovers.reduce((sum, row) => sum + row.size, 0),
     });
-  }
+  };
 
-  if (intent.kill && (state.action === "protected" || state.action === "needs-stop")) {
-    return closeReport(
-      state.position,
-      "Kill switch flattened the short. GET /v2/positions confirmed size 0.",
-      "Kill switch sent reduce-only IOC buys. The short is still open.",
+  if (intent.kill || state.action === "halt-position") {
+    const open = positions.filter((position) => position.size !== 0);
+    if (open.length === 0) {
+      return report({
+        status: intent.kill ? "killed" : "flattened",
+        walletAvailableInr: wallet.available,
+        marginMode,
+        positionSize: 0,
+        alert: null,
+      });
+    }
+    return flattenOpen(
+      open,
+      intent.kill
+        ? "Kill switch flattened every open position. GET /v2/positions confirmed size 0."
+        : "Exchange exposure was flattened after GET /v2/positions confirmed size 0.",
     );
   }
-  if (intent.kill) return report({ status: "killed", walletAvailableInr: wallet.available, marginMode });
 
   if (state.action === "needs-stop") {
-    const restore =
-      intent.symbol === state.position.symbol && intent.stopUsd && intent.stopUsd > 0
-        ? intent.stopUsd
-        : intent.heldSymbol === state.position.symbol && intent.heldStopUsd && intent.heldStopUsd > 0
-          ? intent.heldStopUsd
-          : null;
-    if (!restore) return closeReport(state.position, "Open short had no stop to restore and was confirmed flat.", "Open short has no stop and the cover did not flatten it.");
-    await call({
-      method: "POST",
-      path: "/v2/orders",
-      body: protectionOrder({
-        productId: state.position.productId,
-        qty: Math.abs(state.position.size),
-        stopPrice: priceString(restore, intent.tickSize),
-        limitPrice: priceString(restore * (1 + intent.slippageBps / 10_000), intent.tickSize),
-        kind: "stop_loss_order",
-        clientOrderId: clientOrderId(intent.trialId, state.position.symbol, intent.cycleBucket, "stop"),
-      }),
-    });
-    const checked = asList(await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }))
-      .map(parseOrder)
-      .filter((row): row is RestingOrder => row != null);
-    if (checked.some((order) => stopCoversPosition(order, state.position))) {
-      return report({ status: "stop-restored", walletAvailableInr: wallet.available, marginMode, position: state.position });
+    const restore = stopHint(state.position);
+    if (!restore) {
+      return closeReport(
+        state.position,
+        "Open short had no stop to restore and was confirmed flat.",
+        "Open short has no stop and the cover did not flatten it.",
+      );
     }
-    return closeReport(
-      state.position,
-      "Restored stop was not confirmed live, and the short was then confirmed flat.",
-      "Restored stop was not pending or open for the full size, and the short is still open.",
-    );
+    const outcome = await ensureStop(state.position, restore);
+    return finishProtection(state.position, outcome, "stop-restored");
   }
 
   if (state.action === "protected" || state.action === "skip-duplicate") {
@@ -493,77 +652,75 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   }
 
   const sellLimit = intent.entryUsd * (1 - intent.slippageBps / 10_000);
-  const entry = await call({
-    method: "POST",
-    path: "/v2/orders",
-    body: entryOrder({
-      productId: intent.productId,
-      qty: sized.qty,
-      limitPrice: priceString(sellLimit, intent.tickSize),
-      clientOrderId: entryId ?? "missing",
-    }),
-  });
-  const got = filledQty(entry);
-  if (got < 1) {
-    return report({
-      status: "unfilled",
-      walletAvailableInr: wallet.available,
-      marginMode,
-      marginInr: sized.marginInr,
-      notionalInr: sized.notionalInr,
-      plannedLossInr: sized.plannedLossInr,
-      leverage: sized.leverage,
-      feesInr: sized.feesInr,
-      fundingInr: sized.fundingInr,
+  let entryBody: unknown = null;
+  let entryThrew = false;
+  try {
+    entryBody = await call({
+      method: "POST",
+      path: "/v2/orders",
+      body: entryOrder({
+        productId: intent.productId,
+        qty: sized.qty,
+        limitPrice: priceString(sellLimit, intent.tickSize),
+        clientOrderId: entryId ?? "missing",
+      }),
     });
+  } catch {
+    entryThrew = true;
+  }
+  let got = filledQty(entryBody);
+  if (got < 1 || entryThrew) {
+    const size = await readSigned(productId);
+    if (size === "unknown") {
+      return report({
+        status: "unprotected",
+        error: "Entry acknowledgement was missing and the position could not be re-read. No second entry was sent.",
+        alert: "CRITICAL: entry outcome is unknown. Human intervention required. No duplicate order was sent.",
+        positionConfirmed: false,
+        positionSymbol: intent.symbol,
+        walletAvailableInr: wallet.available,
+        marginMode,
+        leverage: sized.leverage,
+      });
+    }
+    if (size < 0) got = Math.abs(size);
+    else if (got < 1) {
+      return report({
+        status: "unfilled",
+        walletAvailableInr: wallet.available,
+        marginMode,
+        marginInr: sized.marginInr,
+        notionalInr: sized.notionalInr,
+        plannedLossInr: sized.plannedLossInr,
+        leverage: sized.leverage,
+        feesInr: sized.feesInr,
+        fundingInr: sized.fundingInr,
+      });
+    }
   }
 
-  await call({
-    method: "POST",
-    path: "/v2/orders",
-    body: protectionOrder({
-      productId: intent.productId,
-      qty: got,
-      stopPrice: priceString(intent.stopUsd, intent.tickSize),
-      limitPrice: priceString(intent.stopUsd * (1 + intent.slippageBps / 10_000), intent.tickSize),
-      kind: "stop_loss_order",
-      clientOrderId: clientOrderId(intent.trialId, intent.symbol, intent.cycleBucket, "stop"),
-    }),
+  const filled: ExchangePosition = {
+    productId,
+    symbol: intent.symbol,
+    size: -got,
+    marginMode: "isolated",
+    entryPrice: intent.entryUsd,
+    markPrice: null,
+    contractValue: intent.contractValue,
+    realizedPnl: 0,
+    unrealizedPnl: 0,
+    realizedFunding: 0,
+  };
+  const outcome = await ensureStop(filled, intent.stopUsd);
+  const protectedReport = await finishProtection(filled, outcome, "protected", {
+    marginInr: sized.marginInr,
+    notionalInr: sized.notionalInr,
+    plannedLossInr: sized.plannedLossInr,
+    leverage: sized.leverage,
+    feesInr: sized.feesInr,
+    fundingInr: sized.fundingInr,
   });
-  const liveOrders = asList(await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }))
-    .map(parseOrder)
-    .filter((row): row is RestingOrder => row != null);
-  const covered = liveOrders.some((order) => stopCoversPosition(order, { productId, size: -got }));
-  if (!covered) {
-    const closed = await emergencyClose({
-      productId,
-      symbol: intent.symbol,
-      size: -got,
-      marginMode: "isolated",
-      entryPrice: intent.entryUsd,
-      markPrice: null,
-      contractValue: intent.contractValue,
-      realizedPnl: 0,
-      unrealizedPnl: 0,
-      realizedFunding: 0,
-    });
-    return report({
-      status: closed === "closed" ? "flattened" : "unprotected",
-      error:
-        closed === "closed"
-          ? "Stop was not confirmed for the filled size. The short was then confirmed flat."
-          : "Stop was not confirmed for the filled size, and the short is still open.",
-      alert:
-        closed === "closed"
-          ? null
-          : "UNPROTECTED: filled short has no live stop and the cover did not flatten it. The next cycle will retry.",
-      walletAvailableInr: wallet.available,
-      marginMode,
-      leverage: sized.leverage,
-      positionSize: closed === "closed" ? 0 : -got,
-      positionSymbol: intent.symbol,
-    });
-  }
+  if (protectedReport.status !== "protected") return protectedReport;
 
   if (intent.takeProfitUsd != null && intent.takeProfitUsd < intent.entryUsd) {
     try {
@@ -584,17 +741,5 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     }
   }
 
-  return report({
-    status: "protected",
-    walletAvailableInr: wallet.available,
-    marginMode,
-    marginInr: sized.marginInr,
-    notionalInr: sized.notionalInr,
-    plannedLossInr: sized.plannedLossInr,
-    leverage: sized.leverage,
-    feesInr: sized.feesInr,
-    fundingInr: sized.fundingInr,
-    positionSize: -got,
-    positionSymbol: intent.symbol,
-  });
+  return protectedReport;
 }

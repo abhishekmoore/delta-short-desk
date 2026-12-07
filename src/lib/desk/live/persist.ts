@@ -65,15 +65,16 @@ export async function auditLive(kind: string, payload: unknown): Promise<void> {
   ]);
 }
 
-export async function loadLastAudit(kind: string): Promise<{ kind: string; payload: Record<string, unknown> } | null> {
+export async function loadLastAudit(kind: string): Promise<{ kind: string; at: string; payload: Record<string, unknown> } | null> {
   const sql = await db();
-  const rows = await sql.query<{ kind: string; payload: unknown }>(
-    "select kind, payload from live_audit where kind = $1 order by at desc limit 1",
+  const rows = await sql.query<{ kind: string; at: string | Date; payload: unknown }>(
+    "select kind, at, payload from live_audit where kind = $1 order by at desc limit 1",
     [kind],
   );
   const row = rows[0];
   if (!row) return null;
   const payload = typeof row.payload === "string" ? (JSON.parse(row.payload) as unknown) : row.payload;
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { kind: row.kind, payload: {} };
-  return { kind: row.kind, payload: payload as Record<string, unknown> };
+  const at = new Date(row.at).toISOString();
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { kind: row.kind, at, payload: {} };
+  return { kind: row.kind, at, payload: payload as Record<string, unknown> };
 }

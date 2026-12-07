@@ -1,0 +1,561 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { coldView } from "./view.ts";
+import { resolveConfig } from "./types.ts";
+import { assessTrial, TRIAL_MS, UNLOCK_VALUE } from "./live/gate.ts";
+import type { TrialRow } from "./live/gate.ts";
+import { maybeRunLive } from "./live/pass.ts";
+import { DELTA_INDIA_INR_PER_USD } from "./live/fx.ts";
+import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
+import { liveLeverage, sizeIsolatedShort } from "./live/size.ts";
+import {
+  closeAlreadyWorking,
+  coverLimitPrice,
+  entryAllowed,
+  liveFollowUp,
+  presentExecution,
+  releaseToPaperDecision,
+} from "./live/safety.ts";
+
+const walletRow = {
+  asset_symbol: "INR",
+  available_balance: "100000",
+  balance: "250000",
+  user_id: 42,
+};
+
+const shortRow = {
+  product_id: 27,
+  product_symbol: "BTCUSD",
+  size: -4,
+  margin_mode: "isolated",
+  entry_price: "100",
+  mark_price: "101",
+  contract_value: "1",
+  realized_pnl: "0",
+  unrealized_pnl: "0",
+  realized_funding: "0",
+};
+
+function pendingStop(size: number, productId = 27) {
+  return {
+    id: 1,
+    product_id: productId,
+    client_order_id: "stop",
+    stop_order_type: "stop_loss_order",
+    reduce_only: "true",
+    side: "buy",
+    size,
+    state: "pending",
+  };
+}
+
+function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
+  return {
+    apiBase: "https://api.india.delta.exchange",
+    now: 1_700_000_000_000,
+    cycleBucket: 1,
+    trialId: "current",
+    entriesAllowed: true,
+    kill: false,
+    armedAvailableInr: 100_000,
+    armedTotalInr: 250_000,
+    heldSymbol: null,
+    heldStopUsd: null,
+    tickSize: null,
+    symbol: "BTCUSD",
+    productId: 27,
+    settlingAsset: "USD",
+    quotingAsset: "USD",
+    contractType: "perpetual_futures",
+    notionalType: "vanilla",
+    tradable: true,
+    tradableReason: null,
+    entryUsd: 10,
+    stopUsd: 11,
+    takeProfitUsd: 9,
+    contractValue: 1,
+    initialMargin: 0.5,
+    exchangeLeverageCap: 2,
+    configuredLeverageCap: 2,
+    feeRate: 0.0005,
+    fundingRate: 0.0001,
+    slippageBps: 5,
+    minQty: 1,
+    maxQty: null,
+    riskApproved: true,
+    riskApprovedQty: 10_000,
+    ...patch,
+  };
+}
+
+function scripted(handler: (call: LiveCall) => unknown) {
+  const calls: LiveCall[] = [];
+  return {
+    calls,
+    exchange: {
+      async call(input: LiveCall) {
+        calls.push(input);
+        const custom = handler(input);
+        if (custom !== undefined) return custom;
+        if (input.path === "/v2/sub_accounts") {
+          return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
+        }
+        if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
+        return { success: true, result: null };
+      },
+    },
+  };
+}
+
+function ok(result: unknown) {
+  return { success: true, result };
+}
+
+function trial(now: number, patch: Partial<TrialRow> = {}): TrialRow {
+  return {
+    id: "current",
+    armedAt: now - 1_000,
+    expiresAt: now + TRIAL_MS,
+    killedAt: null,
+    releasedAt: null,
+    armedAvailableInr: 100_000,
+    armedTotalInr: 250_000,
+    ...patch,
+  };
+}
+
+test("cover limits step wider and never become a market order", () => {
+  const first = coverLimitPrice({ attempt: 1, entryUsd: 100, stopUsd: 110, markUsd: null, slippageBps: 5 });
+  assert.ok(first != null && first > 110);
+  const second = coverLimitPrice({ attempt: 2, entryUsd: 100, stopUsd: 110, markUsd: null, slippageBps: 5 });
+  const third = coverLimitPrice({ attempt: 3, entryUsd: 100, stopUsd: 110, markUsd: null, slippageBps: 5 });
+  assert.ok(second != null && third != null && third > second && second > first);
+  const marked = coverLimitPrice({ attempt: 1, entryUsd: 100, stopUsd: 110, markUsd: 200, slippageBps: 5 });
+  assert.equal(marked, 200);
+  assert.equal(coverLimitPrice({ attempt: 1, entryUsd: null, stopUsd: null, markUsd: null, slippageBps: 5 }), null);
+});
+
+test("entry is blocked when market data or the signal pipeline is down, and management still runs", () => {
+  assert.equal(
+    entryAllowed({
+      gateEntries: true,
+      blockNewEntries: false,
+      marketOk: false,
+      proposalReady: true,
+      riskApproved: true,
+    }),
+    false,
+  );
+  assert.equal(
+    liveFollowUp({ signalFailed: true, trialLoaded: true, manageExchange: true }).runExchange,
+    true,
+  );
+  assert.equal(
+    liveFollowUp({ signalFailed: true, trialLoaded: true, manageExchange: true }).blockNewEntries,
+    true,
+  );
+  assert.deepEqual(liveFollowUp({ signalFailed: false, trialLoaded: false, manageExchange: true }), {
+    runExchange: false,
+    blockNewEntries: true,
+  });
+  assert.equal(
+    entryAllowed({
+      gateEntries: true,
+      blockNewEntries: false,
+      marketOk: true,
+      proposalReady: true,
+      riskApproved: true,
+    }),
+    true,
+  );
+});
+
+test("a newer live-error hides a stale protected pass without deleting the record shape", () => {
+  const view = presentExecution([
+    {
+      kind: "live-pass",
+      at: "2026-12-07T10:00:00.000Z",
+      payload: { status: "protected", positionSymbol: "BTCUSD", positionSize: -4, positionConfirmed: true, alert: null },
+    },
+    {
+      kind: "live-error",
+      at: "2026-12-07T10:01:00.000Z",
+      payload: { message: "Socket hang up. No further order was sent by this cycle." },
+    },
+  ]);
+  assert.equal(view.executionResult, "live-error");
+  assert.equal(view.stopConfirmed, false);
+  assert.equal(view.positionStatus, "unconfirmed");
+  assert.equal(view.positionSize, null);
+  assert.equal(view.manualIntervention, true);
+  assert.match(view.lastError ?? "", /Socket hang up/);
+  const older = presentExecution([
+    {
+      kind: "live-error",
+      at: "2026-12-07T09:00:00.000Z",
+      payload: { message: "old" },
+    },
+    {
+      kind: "live-pass",
+      at: "2026-12-07T10:02:00.000Z",
+      payload: { status: "protected", positionSymbol: "BTCUSD", positionSize: -4, positionConfirmed: true },
+    },
+  ]);
+  assert.equal(older.executionResult, "protected");
+  assert.equal(older.stopConfirmed, true);
+  assert.equal(older.positionStatus, "open");
+  assert.equal(older.positionSize, -4);
+});
+
+test("return to paper is refused while any exchange size is open or unread", () => {
+  const now = 5_000;
+  const open = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [-2] });
+  assert.equal(open.ok, false);
+  if (!open.ok) assert.match(open.error, /Management continues/);
+  const unread = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: null });
+  assert.equal(unread.ok, false);
+  const flat = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [] });
+  assert.equal(flat.ok, true);
+  const early = releaseToPaperDecision({ now, killedAt: null, expiresAt: now + TRIAL_MS, exchangeSizes: [] });
+  assert.equal(early.ok, false);
+});
+
+test("entry partially filled is stopped only for the fill, and a rejected stop then closes that size", async () => {
+  let stopSize = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET" && !call.path.includes("flat")) {
+      return ok(null);
+    }
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.body?.side === "sell") {
+      const size = Number(call.body.size);
+      return ok({ id: 7, size, unfilled_size: size - 4 });
+    }
+    if (call.body?.stop_order_type === "stop_loss_order") {
+      stopSize = Number(call.body.size);
+      return { success: false, error: { code: "rejected" } };
+    }
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    if (call.path === "/v2/positions") return ok({ size: stopSize && call.body ? -4 : -4 });
+    if (call.body?.time_in_force === "ioc") return ok({ id: 9, size: call.body.size });
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent());
+  assert.equal(stopSize, 4);
+  const sell = report.ordersSent.find((call) => call.body?.side === "sell");
+  assert.ok(sell && Number(sell.body?.size) > 4);
+  const cover = report.ordersSent.find((call) => call.body?.reduce_only === "true" && call.body?.time_in_force === "ioc");
+  assert.equal(cover?.body?.size, 4);
+  assert.equal(cover?.body?.side, "buy");
+  assert.equal(cover?.body?.order_type, "limit_order");
+  assert.notEqual(cover?.body?.order_type, "market_order");
+});
+
+test("a stop timeout that the exchange accepted is not sent twice and is not flattened", async () => {
+  let stops = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.body?.stop_order_type === "stop_loss_order") {
+      stops += 1;
+      throw new Error("socket hang up");
+    }
+    if (call.path === "/v2/orders" && call.method === "GET") return ok(stops > 0 ? [pendingStop(4)] : []);
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent({ entriesAllowed: false, heldSymbol: "BTCUSD", heldStopUsd: 110 }));
+  assert.equal(report.status, "stop-restored");
+  assert.equal(stops, 1);
+  assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc"), false);
+});
+
+test("a stop that is missing on the first read and present on the next is not closed", async () => {
+  let orderReads = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET") return ok(null);
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.body?.side === "sell") return ok({ id: 7, size: call.body.size, unfilled_size: 0 });
+    if (call.body?.stop_order_type === "stop_loss_order") return ok({ id: 8 });
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      orderReads += 1;
+      return ok(orderReads >= 3 ? [pendingStop(Number(book.calls.find((item) => item.body?.side === "sell")?.body?.size ?? 1))] : []);
+    }
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent({ takeProfitUsd: null }));
+  assert.equal(report.status, "protected");
+  assert.equal(book.calls.some((call) => call.body?.reduce_only === "true" && call.body?.time_in_force === "ioc"), false);
+  assert.ok(orderReads >= 3);
+});
+
+test("emergency close uses the remaining size and stays critical when every reduce is rejected", async () => {
+  let flats = 0;
+  const partial = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    if (call.path === "/v2/positions") return ok({ size: flats === 0 ? -4 : -2, product_id: 27, product_symbol: "BTCUSD", entry_price: "100", mark_price: "101" });
+    if (call.body?.time_in_force === "ioc") {
+      flats += 1;
+      return ok({ id: flats });
+    }
+    return undefined;
+  });
+  const open = await runLiveSession(partial.exchange, intent({ kill: true }));
+  assert.equal(open.status, "unprotected");
+  assert.match(open.alert ?? "", /UNPROTECTED/);
+  assert.match(open.alert ?? "", /CRITICAL/);
+  assert.match(open.alert ?? "", /retry/);
+  assert.equal(open.positionSize, -2);
+  const sizes = partial.calls.filter((call) => call.body?.time_in_force === "ioc").map((call) => call.body?.size);
+  assert.deepEqual(sizes, [4, 2, 2]);
+
+  const rejected = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100" });
+    if (call.body?.time_in_force === "ioc") throw new Error("Delta rejected the request (post_only).");
+    return undefined;
+  });
+  const stuck = await runLiveSession(rejected.exchange, intent({ kill: true }));
+  assert.equal(stuck.status, "unprotected");
+  assert.equal(stuck.positionSize, -4);
+  assert.equal(rejected.calls.filter((call) => call.method === "POST" && call.path === "/v2/orders").length, KILL_ATTEMPTS);
+  assert.equal(stuck.alert?.includes("not a liquidation"), true);
+});
+
+test("kill reports the remaining size and closes every open short, not the last audit symbol", async () => {
+  const one = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100" });
+    if (call.body?.time_in_force === "ioc") return ok({ id: 1 });
+    return undefined;
+  });
+  const remains = await runLiveSession(one.exchange, intent({ kill: true, symbol: null, heldSymbol: null }));
+  assert.equal(remains.status, "unprotected");
+  assert.equal(remains.positionSize, -4);
+  assert.match(remains.alert ?? "", /BTCUSD -4/);
+
+  const flatFor = new Set<number>();
+  const many = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") {
+      return ok([
+        shortRow,
+        { ...shortRow, product_id: 28, product_symbol: "ETHUSD", size: -2 },
+      ]);
+    }
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    if (call.path === "/v2/positions") {
+      const id = Number(call.query?.replace("product_id=", ""));
+      return ok({
+        size: flatFor.has(id) ? 0 : id === 28 ? -2 : -1,
+        product_id: id,
+        product_symbol: id === 28 ? "ETHUSD" : "BTCUSD",
+        entry_price: "100",
+      });
+    }
+    if (call.body?.time_in_force === "ioc") {
+      flatFor.add(Number(call.body.product_id));
+      return ok({ id: 1 });
+    }
+    return undefined;
+  });
+  const killed = await runLiveSession(many.exchange, intent({ kill: true, symbol: "BTCUSD" }));
+  assert.equal(killed.status, "flattened");
+  assert.equal(killed.positionSize, 0);
+  const products = many.calls.filter((call) => call.body?.time_in_force === "ioc").map((call) => call.body?.product_id);
+  assert.ok(products.includes(27));
+  assert.ok(products.includes(28));
+});
+
+test("a resting reduce-only close blocks a duplicate kill order", async () => {
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      return ok([
+        {
+          id: 3,
+          product_id: 27,
+          client_order_id: "working",
+          stop_order_type: null,
+          reduce_only: "true",
+          side: "buy",
+          size: 4,
+          state: "open",
+        },
+      ]);
+    }
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100" });
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent({ kill: true }));
+  assert.equal(report.status, "unprotected");
+  assert.equal(book.calls.some((call) => call.method === "POST"), false);
+  assert.equal(closeAlreadyWorking([{ productId: 27, reduceOnly: true, side: "buy", state: "open", stopOrderType: null }], 27), true);
+});
+
+test("worker restart and an expired trial keep managing an open short and do not sell again", async () => {
+  const restart = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.body?.stop_order_type === "stop_loss_order") return ok({ id: 8 });
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      const placed = restart.calls.some((item) => item.body?.stop_order_type === "stop_loss_order");
+      return ok(placed ? [pendingStop(4)] : []);
+    }
+    return undefined;
+  });
+  const managed = await runLiveSession(
+    restart.exchange,
+    intent({ entriesAllowed: true, riskApproved: true, heldSymbol: "BTCUSD", heldStopUsd: 110, stopUsd: 110 }),
+  );
+  assert.equal(managed.status, "stop-restored");
+  assert.equal(restart.calls.some((call) => call.body?.side === "sell"), false);
+
+  const expired = assessTrial({
+    unlock: UNLOCK_VALUE,
+    now: 5_000 + TRIAL_MS,
+    killed: false,
+    trial: trial(5_000, { armedAt: 5_000, expiresAt: 5_000 + TRIAL_MS }),
+  });
+  assert.equal(expired.entriesAllowed, false);
+  assert.equal(expired.manageExchange, true);
+  const held = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders") return ok([pendingStop(4)]);
+    return undefined;
+  });
+  const kept = await runLiveSession(held.exchange, intent({ entriesAllowed: false, riskApproved: true }));
+  assert.equal(kept.status, "protected");
+  assert.equal(held.calls.some((call) => call.method === "POST"), false);
+});
+
+test("an entry timeout that left a position is protected and is not sold twice", async () => {
+  let sells = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletRow]);
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET") return ok(null);
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.body?.side === "sell") {
+      sells += 1;
+      throw new Error("socket hang up");
+    }
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "10" });
+    if (call.body?.stop_order_type === "stop_loss_order") return ok({ id: 8 });
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      const placed = book.calls.some((item) => item.body?.stop_order_type === "stop_loss_order");
+      return ok(placed ? [pendingStop(4)] : []);
+    }
+    if (call.method === "POST" && call.path.endsWith("/orders/leverage")) return ok({ leverage: "2" });
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent({ takeProfitUsd: null }));
+  assert.equal(sells, 1);
+  assert.equal(report.status, "protected");
+  assert.equal(report.positionSize, -4);
+  const stop = book.calls.find((call) => call.body?.stop_order_type === "stop_loss_order");
+  assert.equal(stop?.body?.size, 4);
+});
+
+test("market data failure still reconciles an open position and does not enter", async () => {
+  const previous = {
+    key: process.env.DELTA_API_KEY,
+    secret: process.env.DELTA_API_SECRET,
+    unlock: process.env.DESK_LIVE_UNLOCK,
+  };
+  process.env.DELTA_API_KEY = "test-key";
+  process.env.DELTA_API_SECRET = "test-secret";
+  process.env.DESK_LIVE_UNLOCK = UNLOCK_VALUE;
+  const calls: LiveCall[] = [];
+  const saved: { payload: Record<string, unknown> | null } = { payload: null };
+  try {
+    const now = Date.now();
+    await maybeRunLive(
+      { view: coldView(resolveConfig({})), trial: trial(now), now },
+      {
+        fetchTickers: async () => {
+          throw new Error("ticker down");
+        },
+        fetchProducts: async () => {
+          throw new Error("products down");
+        },
+        loadLastAudit: async () => null,
+        auditLive: async (_kind, payload) => {
+          saved.payload = payload as Record<string, unknown>;
+        },
+        createExchange: () => ({
+          async call(input) {
+            calls.push(input);
+            if (input.path === "/v2/wallet/balances") return ok([walletRow]);
+            if (input.path === "/v2/sub_accounts") {
+              return ok([{ id: 42, margin_mode: "isolated", is_sub_account: false }]);
+            }
+            if (input.path === "/v2/positions/margined") return ok([shortRow]);
+            if (input.path === "/v2/orders") return ok([pendingStop(4)]);
+            return ok(null);
+          },
+        }),
+      },
+    );
+  } finally {
+    if (previous.key == null) delete process.env.DELTA_API_KEY;
+    else process.env.DELTA_API_KEY = previous.key;
+    if (previous.secret == null) delete process.env.DELTA_API_SECRET;
+    else process.env.DELTA_API_SECRET = previous.secret;
+    if (previous.unlock == null) delete process.env.DESK_LIVE_UNLOCK;
+    else process.env.DESK_LIVE_UNLOCK = previous.unlock;
+  }
+  assert.equal(calls.some((call) => call.path === "/v2/positions/margined"), true);
+  assert.equal(calls.some((call) => call.method === "POST"), false);
+  assert.equal(saved.payload?.status, "protected");
+  assert.equal(saved.payload?.marketDataOk, false);
+  assert.equal(resolveConfig({ LIVE_TRADING_ENABLED: "true" }).liveTradingEnabled, false);
+});
+
+test("risk caps stay short-only, 2x, 5% isolated, and contract value is not assumed to be 1", () => {
+  assert.equal(DELTA_INDIA_INR_PER_USD, 85);
+  assert.equal(liveLeverage({ configuredCap: 100, exchangeCap: 100 }), 2);
+  const unit = sizeIsolatedShort({
+    availableInr: 100_000,
+    leverage: 2,
+    entryUsd: 100,
+    stopUsd: 101,
+    contractValue: 1,
+    feeRate: 0.0005,
+    fundingRate: 0.0001,
+    minQty: 1,
+    maxQty: null,
+    riskApprovedQty: 10_000,
+  });
+  const fraction = sizeIsolatedShort({
+    availableInr: 100_000,
+    leverage: 2,
+    entryUsd: 100,
+    stopUsd: 101,
+    contractValue: 0.001,
+    feeRate: 0.0005,
+    fundingRate: 0.0001,
+    minQty: 1,
+    maxQty: null,
+    riskApprovedQty: 10_000,
+  });
+  assert.ok(!("error" in unit) && !("error" in fraction));
+  if ("error" in unit || "error" in fraction) return;
+  assert.equal(unit.leverage, 2);
+  assert.equal(fraction.leverage, 2);
+  assert.ok(fraction.qty > unit.qty);
+  assert.ok(fraction.marginInr <= 100_000 * 0.05 + 1e-6);
+  assert.equal(Math.round(fraction.notionalInr), Math.round(fraction.qty * 100 * 0.001 * 85));
+});

@@ -2,6 +2,8 @@ import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, TRIAL_MS, UNLOCK_VALUE, assessTr
 import { createDeltaExchange } from "./http.ts";
 import { auditLive, loadLastAudit, loadTrial, saveTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
+import { parsePosition } from "./reconcile.ts";
+import { presentExecution, releaseToPaperDecision } from "./safety.ts";
 import { runLiveSession, type LiveIntent } from "./session.ts";
 import { probeAccount } from "./probe.ts";
 
@@ -30,6 +32,10 @@ export type LivePanel = {
   unrealizedPnlUsd: number | null;
   positionSymbol: string | null;
   positionSize: number | null;
+  positionStatus: "open" | "flat" | "unconfirmed";
+  stopConfirmed: boolean;
+  manualIntervention: boolean;
+  executionAt: string | null;
   alert: string | null;
   plannedLossInr: number | null;
   marginMode: string | null;
@@ -37,16 +43,6 @@ export type LivePanel = {
   walletLossInr: number | null;
   inrPerUsd: number | null;
 };
-
-const FLAT_STATUS = new Set([
-  "killed",
-  "flattened",
-  "entries-blocked",
-  "risk-rejected",
-  "unfilled",
-  "blocked",
-  "daily-loss",
-]);
 
 function keysPresent(): boolean {
   return Boolean(process.env.DELTA_API_KEY?.trim() && process.env.DELTA_API_SECRET?.trim());
@@ -60,6 +56,18 @@ function numOrNull(value: unknown): number | null {
 
 function textOrNull(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function openSizes(body: unknown): number[] {
+  if (!body || typeof body !== "object") return [];
+  const record = body as { success?: unknown; result?: unknown };
+  if (record.success === false) throw new Error("Delta rejected the position read.");
+  const result = "result" in record ? record.result : body;
+  const rows = Array.isArray(result) ? result : [];
+  return rows
+    .map(parsePosition)
+    .filter((row): row is NonNullable<typeof row> => row != null)
+    .map((row) => row.size);
 }
 
 function killIntent(trial: TrialRow, now: number): LiveIntent {
@@ -108,8 +116,10 @@ export async function livePanel(now = Date.now()): Promise<LivePanel> {
     now,
     killed: trial?.killedAt != null,
   });
-  const last = await loadLastAudit("live-pass").catch(() => null);
-  const payload = last?.payload ?? {};
+  const pass = await loadLastAudit("live-pass").catch(() => null);
+  const failure = await loadLastAudit("live-error").catch(() => null);
+  const execution = presentExecution([pass, failure]);
+  const payload = execution.usePassFields && execution.pass ? execution.pass : {};
   const shown = trial && trial.releasedAt == null ? trial : null;
   return {
     mode: gate.mode,
@@ -121,8 +131,12 @@ export async function livePanel(now = Date.now()): Promise<LivePanel> {
     secondsLeft: shown ? Math.max(0, Math.ceil((shown.expiresAt - now) / 1000)) : null,
     killed: shown?.killedAt != null,
     reasons: gate.reasons,
-    lastStatus: textOrNull(payload.status),
-    lastError: textOrNull(payload.error),
+    lastStatus: execution.executionResult,
+    lastError: execution.lastError,
+    executionAt: execution.executionAt,
+    positionStatus: execution.positionStatus,
+    stopConfirmed: execution.stopConfirmed,
+    manualIntervention: execution.manualIntervention,
     walletAvailableInr: numOrNull(payload.walletAvailableInr) ?? (shown ? shown.armedAvailableInr : null),
     marginInr: numOrNull(payload.marginInr),
     notionalInr: numOrNull(payload.notionalInr),
@@ -134,9 +148,9 @@ export async function livePanel(now = Date.now()): Promise<LivePanel> {
     takeProfitUsd: numOrNull(payload.takeProfitUsd),
     realizedPnlUsd: numOrNull(payload.realizedPnlUsd),
     unrealizedPnlUsd: numOrNull(payload.unrealizedPnlUsd),
-    positionSymbol: textOrNull(payload.positionSymbol),
-    positionSize: numOrNull(payload.positionSize),
-    alert: textOrNull(payload.alert),
+    positionSymbol: execution.positionSymbol,
+    positionSize: execution.positionSize,
+    alert: execution.alert,
     plannedLossInr: numOrNull(payload.plannedLossInr),
     marginMode: textOrNull(payload.marginMode),
     openPnlInr: numOrNull(payload.openPnlInr),
@@ -213,16 +227,24 @@ export async function returnToPaper(confirm: string, now = Date.now()): Promise<
   if (confirm !== PAPER_PHRASE) throw new Error("Type RETURN TO PAPER. Nothing was sent.");
   const trial = await loadTrial();
   if (!trial || trial.releasedAt != null) return livePanel(now);
-  const last = await loadLastAudit("live-pass").catch(() => null);
-  const status = typeof last?.payload.status === "string" ? last.payload.status : "";
-  const size = Number(last?.payload.positionSize);
-  const positionOpen = Number.isFinite(size) && size < 0;
-  if (positionOpen || (status !== "" && !FLAT_STATUS.has(status))) {
-    throw new Error("A live short is still open or unconfirmed. Kill it and wait until status is flat. Nothing was sent.");
+  const apiKey = process.env.DELTA_API_KEY?.trim() ?? "";
+  const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
+  let exchangeSizes: number[] | null = null;
+  if (apiKey && apiSecret) {
+    try {
+      const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
+      exchangeSizes = openSizes(await exchange.call({ method: "GET", path: "/v2/positions/margined" }));
+    } catch {
+      exchangeSizes = null;
+    }
   }
-  if (trial.killedAt == null && now < trial.expiresAt) {
-    throw new Error("Type KILL LIVE before RETURN TO PAPER while the hour is still running. Nothing was sent.");
-  }
+  const decision = releaseToPaperDecision({
+    now,
+    killedAt: trial.killedAt,
+    expiresAt: trial.expiresAt,
+    exchangeSizes,
+  });
+  if (!decision.ok) throw new Error(decision.error);
   await saveTrial({ ...trial, releasedAt: now });
   await auditLive("paper", { at: new Date(now).toISOString() });
   return livePanel(now);

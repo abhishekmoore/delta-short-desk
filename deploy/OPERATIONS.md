@@ -22,6 +22,10 @@ DELTA_API_BASE=https://api.india.delta.exchange
 
 `LIVE_TRADING_ENABLED=true` does not enable orders. The dashboard phrase `ARM LIVE TRIAL` only reads the account. It stores the INR available balance and the INR wallet total, and it refuses to arm unless `GET /v2/sub_accounts` shows this wallet user as `isolated` and the book is flat. It does not place an order and it does not call `PUT /v2/users/margin_mode`. Process start never arms a trial. The next worker cycle is the first moment an order can be sent, and only if the risk engine approved a short.
 
+Position management does not wait for a new signal. If public tickers, product specs, or the signal pipeline fail, the worker still reads exchange positions and stops. A new entry is blocked until that data is back. A database outage blocks entries and skips the exchange pass until the trial row can be read again. Startup does not clear an open position.
+
+A protective stop is confirmed only when the exchange lists it pending or open for the full size. A timeout is reconciled before any retry. If the stop is absent, the desk sends up to three reduce-only limit IOC buys, re-reading size before each one and widening the limit by 0% then 1% then 2%. It does not send a market order and it does not claim the position was liquidated. If size remains, the panel stays unprotected and asks for a human. KILL LIVE reads every open position from the exchange, not from the last audit row. RETURN TO PAPER is refused unless that read shows a flat book.
+
 ## One process
 
 Laptop: run `npm run dev` only. That process serves the dashboard and is the only cycle executor. Do not also run `npm run desk:worker`.
