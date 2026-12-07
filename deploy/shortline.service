@@ -1,0 +1,27 @@
+# Secrets stay in /etc/shortline.env (mode 0600). Do not put keys in this unit.
+# This process is the dashboard, /api/health, and the only cycle executor.
+# Do not also run npm run desk:worker or npm run dev against the same database.
+# Startup does not arm a trial. A saved trial is reloaded and reconciled. It is not created.
+[Unit]
+Description=Shortline desk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=shortline
+Group=shortline
+WorkingDirectory=/opt/shortline
+EnvironmentFile=/etc/shortline.env
+Environment=HOST=0.0.0.0
+Environment=PORT=8080
+Environment=NITRO_HOST=0.0.0.0
+Environment=NITRO_PORT=8080
+ExecStart=/usr/bin/node .output/server/index.mjs
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

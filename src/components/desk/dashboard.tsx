@@ -1,6 +1,24 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { clearDeskHalt, readDeskState, runDeskCycle } from "@/lib/desk/server";
+import { armLiveTrial, clearDeskHalt, killLiveTrial, readDeskState, readLiveAccount, readLivePanel, returnToPaper, runDeskCycle } from "@/lib/desk/server";
+import type { LivePanel } from "@/lib/desk/live/control";
 import type { DeskView, PaperPosition } from "@/lib/desk/types";
+
+function inr(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  return `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+}
+
+function clock(seconds: number | null | undefined): string {
+  if (seconds == null) return "—";
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function usdPx(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  return px(n);
+}
 
 function money(n: number): string {
   return n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
@@ -27,20 +45,28 @@ function tone(n: number): string {
 
 export function DeskDashboard({ initial }: { initial: DeskView }) {
   const [view, setView] = useState(initial);
+  const [live, setLive] = useState<LivePanel | null>(null);
+  const [confirm, setConfirm] = useState("");
   const [pending, setPending] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [accountNote, setAccountNote] = useState<string | null>(null);
 
   useEffect(() => {
     let stop = false;
     const refresh = async () => {
       try {
         const next = await readDeskState();
-        if (!stop) setView(next);
+        const panel = await readLivePanel();
+        if (!stop) {
+          setView(next);
+          setLive(panel);
+        }
       } catch (error) {
         if (!stop) setLocalError(error instanceof Error ? error.message : "Desk read failed");
       }
     };
     const id = window.setInterval(() => void refresh(), 15_000);
+    void refresh();
     return () => {
       stop = true;
       window.clearInterval(id);
@@ -56,13 +82,16 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
           <p className="font-mono text-xs tracking-widest text-gold uppercase">Delta perpetuals · short only</p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight">Shortline</h1>
           <p className="mt-1 max-w-xl text-sm text-muted">
-            Seven agents share one paper book. They keep scanning the live Delta universe while any short is open.
-            Nothing is sent to the exchange.
+            {live?.mode === "LIVE"
+              ? "LIVE trial. One isolated short. Margin is 5% of available INR. USD contract value uses the fixed ₹85 rate. A fill is protected only after Delta shows the stop."
+              : "Seven agents share one paper book. This page does not run a second worker. Live orders stay off until you arm a 60-minute trial."}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-full border border-line bg-surface px-3 py-2 font-mono text-xs text-gold">
-            PAPER · LIVE OFF
+          <span
+            className={`rounded-full border px-3 py-2 font-mono text-xs ${live?.mode === "LIVE" ? "border-short bg-short text-white" : "border-line bg-surface text-gold"}`}
+          >
+            {live?.mode === "LIVE" ? "LIVE" : "PAPER"} · {live?.entriesAllowed ? "ENTRIES ON" : "LIVE OFF"}
           </span>
           <button
             type="button"
@@ -94,6 +123,94 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
           {localError || view.error}
         </p>
       ) : null}
+
+      {live?.lastStatus === "unprotected" || live?.alert ? (
+        <p className="mt-4 rounded-desk border border-short bg-short px-4 py-3 text-sm text-white">
+          {live?.alert ?? "UNPROTECTED: the exchange still shows an open short."}
+        </p>
+      ) : null}
+
+      <section className="mt-4 rounded-desk border border-line bg-surface p-4">
+        <h2 className="text-sm font-medium">{live?.mode === "LIVE" ? "Live trial" : "Paper mode"}</h2>
+        <p className="mt-1 text-sm text-muted">
+          {live?.mode === "LIVE"
+            ? `Countdown ${clock(live.secondsLeft)}. New entries stop at expiry. An open short is not force-closed by the timer.`
+            : "Arming only reads the account. It does not place an order and it does not change margin mode. One process, npm run dev, is the cycle executor."}
+        </p>
+        <div className="mt-3 grid gap-2 text-sm sm:grid-cols-4">
+          <Stat label="Available INR" value={inr(live?.walletAvailableInr)} hint="Futures wallet, not spot" />
+          <Stat label="Margin" value={inr(live?.marginInr)} hint="Locked collateral, not the loss" />
+          <Stat label="Planned loss" value={inr(live?.plannedLossInr)} hint="Stop gap plus fees and funding" />
+          <Stat label="Notional" value={inr(live?.notionalInr)} hint={live?.leverage ? `${live.leverage}x cap 2` : "Leverage"} />
+          <Stat label="Countdown" value={clock(live?.secondsLeft)} hint={live?.expiresAt ?? "Not armed"} />
+          <Stat label="Entry" value={usdPx(live?.entryUsd)} hint={live?.positionSymbol ? `${live.positionSymbol} ${live.positionSize ?? ""}` : "No live size"} />
+          <Stat label="Stop" value={usdPx(live?.stopUsd)} hint="Must verify or flatten" />
+          <Stat label="Take profit" value={usdPx(live?.takeProfitUsd)} hint="Reduce-only" />
+          <Stat label="Order" value={live?.lastStatus ?? "idle"} hint={live?.lastError ?? "No exchange order this pass"} />
+          <Stat label="Fees" value={inr(live?.feesInr)} hint="Both sides, reserved" />
+          <Stat label="Funding" value={inr(live?.fundingInr)} hint="Adverse funding reserved" />
+          <Stat
+            label="Open P&L"
+            value={inr(live?.openPnlInr)}
+            hint="Mark formula times ₹85. API pnl fields unused."
+            valueClass={tone(live?.openPnlInr ?? 0)}
+          />
+          <Stat
+            label="Wallet loss"
+            value={inr(live?.walletLossInr)}
+            hint="INR total drop since arm. The 3% check."
+            valueClass={tone(-(live?.walletLossInr ?? 0))}
+          />
+        </div>
+        <form
+          className="mt-3 flex flex-col gap-2 sm:flex-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setPending(true);
+            const phrase = confirm;
+            const action =
+              phrase === "KILL LIVE" ? killLiveTrial : phrase === "RETURN TO PAPER" ? returnToPaper : armLiveTrial;
+            void action({ data: { confirm: phrase } })
+              .then((panel) => {
+                setLive(panel);
+                setConfirm("");
+                setLocalError(null);
+              })
+              .catch((error: unknown) => setLocalError(error instanceof Error ? error.message : "Live control failed"))
+              .finally(() => setPending(false));
+          }}
+        >
+          <input
+            className="min-h-11 flex-1 rounded-full border border-line bg-bg px-4 text-sm"
+            value={confirm}
+            placeholder="ARM LIVE TRIAL, KILL LIVE, or RETURN TO PAPER"
+            onChange={(event) => setConfirm(event.target.value)}
+          />
+          <button type="submit" className="min-h-11 rounded-full border border-short px-4 text-sm text-short" disabled={pending}>
+            Confirm
+          </button>
+          <button
+            type="button"
+            className="min-h-11 rounded-full border border-line px-4 text-sm"
+            disabled={pending}
+            onClick={() => {
+              setPending(true);
+              void readLiveAccount()
+                .then((probe) => {
+                  setAccountNote(
+                    `${probe.host}. ${probe.suitable ? "Suitable" : "Not suitable"}. ${probe.reason} Mode ${probe.marginMode ?? "unread"}. Positions ${probe.positionCount}. Orders ${probe.orderCount}. Leverage ${probe.leverage ?? "unread"}. Product ${probe.product?.symbol ?? "none"} ${probe.product?.settlingAsset ?? "—"}/${probe.product?.quotingAsset ?? "—"} ${probe.product?.contractValue ?? ""}.`.trim(),
+                  );
+                  setLocalError(null);
+                })
+                .catch((error: unknown) => setLocalError(error instanceof Error ? error.message : "Account check failed"))
+                .finally(() => setPending(false));
+            }}
+          >
+            Check account
+          </button>
+        </form>
+        {accountNote ? <p className="mt-2 text-sm text-muted">{accountNote}</p> : null}
+      </section>
 
       <section className="mt-5 grid gap-3 sm:grid-cols-4">
         <Stat label="Equity" value={money(view.account.equity)} hint={`Cash ${money(view.account.cash)}`} />
@@ -237,7 +354,10 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
                 </p>
               ) : null}
               <p className="text-gold">{view.risk?.reasons.join(" ")}</p>
-              <p className="text-xs text-muted">State: proposal, then risk, then paper fill. Exchange-confirmed: no.</p>
+              <p className="text-xs text-muted">
+                State: proposal, then risk, then {live?.mode === "LIVE" ? "the live adapter" : "a paper fill"}. Last
+                exchange status: {live?.lastStatus ?? "none"}.
+              </p>
             </div>
           ) : (
             <p className="text-sm text-muted">Agent 6 has not written a ticket.</p>
@@ -330,7 +450,12 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
         </Panel>
         <Panel title="System" hint={view.source}>
           <ul className="space-y-1 text-sm text-muted">
-            <li>Live trading enabled: false{view.liveRequested ? " (a true flag was ignored)" : ""}</li>
+            <li>Paper lock: liveTradingEnabled false{view.liveRequested ? " (LIVE_TRADING_ENABLED was ignored)" : ""}</li>
+            <li>
+              Trial {live?.mode ?? "PAPER"}
+              {live?.entriesAllowed ? " · new entries on" : " · new live entries off"}
+              {live?.killed ? " · kill latched" : ""}
+            </li>
             <li>
               Worker {view.health.worker?.cycleStatus ?? "—"}
               {view.health.entriesBlocked ? " · new entries blocked" : ""}

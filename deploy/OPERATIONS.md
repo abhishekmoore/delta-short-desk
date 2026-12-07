@@ -1,0 +1,71 @@
+# Shortline operations
+
+Paper is the default. Nothing in this file arms live trading. No live order has been placed by the implementation itself.
+
+## API key
+
+Create a Delta Exchange India key with read and trade only. Do not enable withdrawals. Put it only in the environment, never in git:
+
+```
+DESK_LIVE_UNLOCK=I_UNDERSTAND_LIVE_RISK
+DELTA_API_KEY=
+DELTA_API_SECRET=
+LIVE_MAX_LEVERAGE=2
+DELTA_API_BASE=https://api.india.delta.exchange
+```
+
+`LIVE_TRADING_ENABLED=true` does not enable orders. The dashboard phrase `ARM LIVE TRIAL` only reads the account. It stores the INR available balance and the INR wallet total, and it refuses to arm unless `GET /v2/sub_accounts` shows this wallet user as `isolated` and the book is flat. It does not place an order and it does not call `PUT /v2/users/margin_mode`. Process start never arms a trial. The next worker cycle is the first moment an order can be sent, and only if the risk engine approved a short.
+
+## One process
+
+Laptop: run `npm run dev` only. That process serves the dashboard and is the only cycle executor. Do not also run `npm run desk:worker`.
+
+VPS: run the systemd unit only. It starts `node .output/server/index.mjs` from `npm run build:vps`. That one process serves the dashboard, `GET /api/health`, and the worker. Do not also run `npm run dev` or `npm run desk:worker` on that machine.
+
+`desk_runtime` holds a lease. A second process skips the cycle. The dashboard button **Run one cycle** uses the same server process. It is not a second bot.
+
+The desk button **Check account** sends authenticated GETs only: wallet, `GET /v2/sub_accounts`, margined positions, open and pending orders, one live perpetual's product metadata, and that product's leverage. It does not call `GET /v2/profile`. It does not place or cancel orders and it does not change margin mode or leverage.
+
+## Margin mode
+
+`PUT /v2/users/margin_mode` changes the whole account (`isolated`, `portfolio`, or `cross`). This desk never calls it. `GET /v2/profile` is rejected for API keys after 19 August 2026 and is not called. Arming is refused unless `GET /v2/sub_accounts` contains exactly one row for this wallet's `user_id` and that row's `margin_mode` is `isolated`, and there is no open position and no resting order. Set Isolated in the Delta India UI first. A missing row is not treated as isolated.
+
+## INR and loss
+
+The platform rate is fixed at 1 USD = 85 INR. An INR wallet row is used as rupees. A USD-only row is multiplied by 85. The two are not added.
+
+The 3% daily-loss gate compares the INR wallet `balance` captured at arm time with the current INR wallet `balance`. Position `realized_pnl` and `unrealized_pnl` are not used, because the position schema does not state their unit. If the wallet total was not stored at arm time, new entries stay off. An open short can also raise an alert from the vanilla formula `signed size * contract value * (mark - entry) * 85` when mark and contract value are present. That alert does not force-close, and a missing mark is reported as unmeasured instead of being filled in from the API pnl fields.
+
+## systemd
+
+`deploy/shortline.service` runs `node .output/server/index.mjs`, restarts on failure, and reads `/etc/shortline.env`. Follow [CHECKLIST.md](CHECKLIST.md). Do not use `npm run build` for the VPS process. That preset is Vercel. The VPS build is `npm run build:vps`.
+
+## Health
+
+`GET /api/health`. `liveTradingEnabled` stays `false` (the paper lock). `liveMode` is `PAPER` or `LIVE`. `liveEntries` is true only inside an armed, unlocked, unkilled hour. `ok: false` is HTTP 503.
+
+Logs must not contain the API secret. The live audit writer redacts keys whose names look like `api_key`, `secret`, `signature`, `password`, or `token`.
+
+## Backup
+
+Postgres:
+
+```
+pg_dump --format=custom --file=shortline-$(date -u +%Y%m%dT%H%M%SZ).dump "$DATABASE_URL"
+```
+
+PGLite, worker stopped:
+
+```
+tar -C /opt/shortline -czf shortline-pglite-$(date -u +%Y%m%dT%H%M%SZ).tar.gz data/pglite
+```
+
+Restore a Postgres dump with `pg_restore --clean --if-exists` into an empty database, then start one worker. On startup the worker manages open paper shorts before discovery, and a live trial reconciles exchange positions before any new entry.
+
+Keep the dump off the VPS. Do not put `/etc/shortline.env` in the same archive as a world-readable dump.
+
+## Kill
+
+Type `KILL LIVE` on the desk. That latches the kill and sends up to three reduce-only IOC buy limits. The limit is the higher of 1% through the entry and the stored stop. It is not a market order. Status becomes `flattened` only after `GET /v2/positions?product_id=` shows size 0. If the short remains, status is `unprotected` and the banner stays up. The next cycle retries while the kill latch is on. Expiry alone does not flatten.
+
+`RETURN TO PAPER` is refused while a short is open or the hour has not been killed. After a flat kill, or after expiry with a flat book, it releases the trial and paper fills resume. There is no automatic fallback while the trial row is active.

@@ -1,0 +1,150 @@
+import { createDeltaExchange } from "./http.ts";
+import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
+import { INDIA_API_ORIGIN } from "./product.ts";
+import { accountReadyForNewEntry, parseOrder, parsePosition, type RestingOrder } from "./reconcile.ts";
+import { ORDER_LIST_QUERY, type LiveCall, type LiveExchange } from "./session.ts";
+import { selectInrFuturesWallet } from "./wallet.ts";
+
+export type ProbeProduct = {
+  symbol: string | null;
+  contractType: string | null;
+  notionalType: string | null;
+  contractValue: string | null;
+  settlingAsset: string | null;
+  quotingAsset: string | null;
+  state: string | null;
+};
+
+export type ProbeReport = {
+  readOnly: true;
+  suitable: boolean;
+  reason: string;
+  marginMode: string | null;
+  positionCount: number;
+  orderCount: number;
+  walletAvailableInr: number | null;
+  walletTotalInr: number | null;
+  walletUnitNote: string | null;
+  leverage: string | null;
+  product: ProbeProduct | null;
+  host: string;
+  methodsUsed: string[];
+};
+
+function unwrap(body: unknown): unknown {
+  if (!body || typeof body !== "object") return body;
+  const record = body as { success?: unknown; result?: unknown };
+  return "result" in record ? record.result : body;
+}
+
+function assetSymbol(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && typeof (value as { symbol?: unknown }).symbol === "string") {
+    return (value as { symbol: string }).symbol;
+  }
+  return null;
+}
+
+function readProduct(row: unknown): ProbeProduct | null {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const item = row as Record<string, unknown>;
+  const symbol = typeof item.symbol === "string" ? item.symbol : null;
+  if (!symbol && item.contract_value == null && item.contract_type == null) return null;
+  return {
+    symbol,
+    contractType: typeof item.contract_type === "string" ? item.contract_type : null,
+    notionalType: typeof item.notional_type === "string" ? item.notional_type : null,
+    contractValue: item.contract_value == null ? null : String(item.contract_value),
+    settlingAsset: assetSymbol(item.settling_asset),
+    quotingAsset: assetSymbol(item.quoting_asset),
+    state: typeof item.state === "string" ? item.state : null,
+  };
+}
+
+function emptyProbe(reason: string): ProbeReport {
+  return {
+    readOnly: true,
+    suitable: false,
+    reason,
+    marginMode: null,
+    positionCount: 0,
+    orderCount: 0,
+    walletAvailableInr: null,
+    walletTotalInr: null,
+    walletUnitNote: null,
+    leverage: null,
+    product: null,
+    host: INDIA_API_ORIGIN,
+    methodsUsed: [],
+  };
+}
+
+/**
+ * Authenticated reads only. Throws if a non-GET is attempted.
+ * Does not place, cancel, or change margin mode or leverage.
+ */
+export async function probeAccount(exchange: LiveExchange, productId: number | null): Promise<ProbeReport> {
+  const methodsUsed: string[] = [];
+  const call = async (input: LiveCall) => {
+    if (input.method !== "GET") throw new Error(`Read-only probe refuses ${input.method} ${input.path}.`);
+    methodsUsed.push(`GET ${input.path}`);
+    return unwrap(await exchange.call(input));
+  };
+  const wallet = selectInrFuturesWallet(await call({ method: "GET", path: "/v2/wallet/balances" }));
+  const marginResolved =
+    "error" in wallet
+      ? { error: wallet.error }
+      : marginModeFromSubaccounts(await call({ method: "GET", path: ACCOUNT_MARGIN_PATH }), wallet.userId);
+  const marginMode = "marginMode" in marginResolved ? marginResolved.marginMode : null;
+  const marginError = "error" in marginResolved ? marginResolved.error : null;
+  const positionBody = await call({ method: "GET", path: "/v2/positions/margined" });
+  const positionRows = (Array.isArray(positionBody) ? positionBody : [])
+    .map(parsePosition)
+    .filter((row): row is NonNullable<typeof row> => row != null);
+  const orderBody = await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY });
+  const orderRows = (Array.isArray(orderBody) ? orderBody : [])
+    .map(parseOrder)
+    .filter((row): row is RestingOrder => row != null);
+  const productBody = await call({
+    method: "GET",
+    path: "/v2/products",
+    query: "contract_types=perpetual_futures&states=live&page_size=1",
+  });
+  const listed = Array.isArray(productBody) ? readProduct(productBody[0]) : null;
+  const focus = positionRows[0] ?? null;
+  const focused = focus
+    ? readProduct(await call({ method: "GET", path: `/v2/products/${encodeURIComponent(focus.symbol)}` }))
+    : null;
+  const product = focused ?? listed;
+  const leverageProductId = productId ?? focus?.productId ?? null;
+  let leverage: string | null = null;
+  if (leverageProductId != null) {
+    const lev = await call({ method: "GET", path: `/v2/products/${leverageProductId}/orders/leverage` });
+    if (lev && typeof lev === "object" && "leverage" in lev) leverage = String((lev as { leverage: unknown }).leverage);
+  }
+  const ready = accountReadyForNewEntry({ marginMode, positions: positionRows, orders: orderRows });
+  const walletError = "error" in wallet ? wallet.error : null;
+  return {
+    readOnly: true,
+    suitable: ready.ok && walletError == null,
+    reason: marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
+    marginMode,
+    positionCount: positionRows.length,
+    orderCount: orderRows.length,
+    walletAvailableInr: "error" in wallet ? null : wallet.available,
+    walletTotalInr: "error" in wallet ? null : wallet.total,
+    walletUnitNote: "error" in wallet ? null : wallet.unitNote,
+    leverage,
+    product,
+    host: INDIA_API_ORIGIN,
+    methodsUsed,
+  };
+}
+
+export async function readOnlyAccount(productId: number | null = null): Promise<ProbeReport> {
+  const apiKey = process.env.DELTA_API_KEY?.trim() ?? "";
+  const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
+  if (!apiKey || !apiSecret) return emptyProbe("DELTA_API_KEY or DELTA_API_SECRET is missing. No request was sent.");
+  const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
+  return probeAccount(exchange, productId);
+}

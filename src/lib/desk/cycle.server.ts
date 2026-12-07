@@ -1,6 +1,9 @@
 import { executeDeskCycle } from "./cycle.ts";
 import { fetchCandles, fetchProducts, fetchTickers } from "./delta.ts";
 import { emptyRuntime, assessHealth, isOperationalReason } from "./health.ts";
+import { assessTrial } from "./live/gate.ts";
+import { maybeRunLive } from "./live/pass.ts";
+import { auditLive, loadTrial } from "./live/persist.ts";
 import { freshAccount } from "./paper.ts";
 import { indexSpecs } from "./specs.ts";
 import { clearHaltFlag, loadBook, loadRuntime, loadSnapshot, saveCycle } from "./store.ts";
@@ -67,23 +70,42 @@ async function readSnapshot(): Promise<DeskView> {
 async function execute(allowDiscovery: boolean): Promise<DeskView> {
   const config = resolveConfig(process.env);
   const runtime = await loadRuntime().catch(() => emptyRuntime());
-  return executeDeskCycle({
+  const now = Date.now();
+  const trial = await loadTrial().catch(() => null);
+  const gate = assessTrial({
+    unlock: process.env.DESK_LIVE_UNLOCK,
+    trial,
+    now,
+    killed: trial?.killedAt != null,
+  });
+  const view = await executeDeskCycle({
     config,
-    now: Date.now(),
+    now,
     allowDiscovery,
     runtime,
+    paperFill: gate.paperFill,
     loadBook: () => loadBook(config.startingEquity),
-    save: (book, view, next) => saveCycle(book, view, next),
+    save: (book, nextView, next) => saveCycle(book, nextView, next),
     fetchTickers: () => fetchTickers(config.apiBase),
     fetchSpecs: async () => {
-      const now = Date.now();
-      if (specCache && now - specCache.at < 10 * 60_000) return indexSpecs(specCache.rows, config.maxLeverage);
+      const stamped = Date.now();
+      if (specCache && stamped - specCache.at < 10 * 60_000) return indexSpecs(specCache.rows, config.maxLeverage);
       const rows = await fetchProducts(config.apiBase);
-      specCache = { at: now, rows };
+      specCache = { at: stamped, rows };
       return indexSpecs(rows, config.maxLeverage);
     },
     loadCandles: (symbol, resolution) => fetchCandles(config.apiBase, symbol, resolution, Date.now()),
   });
+  if (gate.manageExchange && trial) {
+    try {
+      await maybeRunLive({ view, trial, now });
+    } catch (error) {
+      await auditLive("live-error", {
+        message: error instanceof Error ? error.message : "Live pass failed. No further order was sent by this cycle.",
+      }).catch(() => undefined);
+    }
+  }
+  return view;
 }
 
 export async function currentRuntime(): Promise<RuntimeSnapshot> {

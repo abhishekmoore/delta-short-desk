@@ -20,6 +20,7 @@ export async function executeDeskCycle(input: {
   fetchSpecs: () => Promise<Map<string, ContractSpec>>;
   loadCandles: CandleLoader;
   discoveryRunner?: typeof runDiscovery;
+  paperFill?: boolean;
 }): Promise<DeskView> {
   const runtime: RuntimeSnapshot = {
     ...emptyRuntime(),
@@ -104,6 +105,7 @@ export async function executeDeskCycle(input: {
       return candles;
     },
     discoveryRunner: input.discoveryRunner,
+    paperFill: input.paperFill,
     onManaged: async (managed) => {
       runtime.recoveryOk = true;
       runtime.lastManagementAt = new Date(input.now).toISOString();

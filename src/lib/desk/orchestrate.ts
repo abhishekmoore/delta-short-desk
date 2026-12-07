@@ -267,14 +267,17 @@ export async function orchestrate(input: {
   allowDiscovery?: boolean;
   blockEntries?: boolean;
   blockReason?: string;
+  /** When false, an approved short is not paper-filled. Used only while a live trial owns execution. */
+  paperFill?: boolean;
   onManaged?: (book: Book) => Promise<void>;
   discoveryRunner?: typeof runDiscovery;
 }): Promise<CycleResult> {
   const profiles = profilesFrom(input.book.profiles);
   const warnings: string[] = [];
   const allowDiscovery = input.allowDiscovery !== false;
+  const paperFill = input.paperFill !== false;
   if (input.config.liveRequested) {
-    warnings.push("LIVE_TRADING_ENABLED was requested and ignored. No exchange order path exists.");
+    warnings.push("LIVE_TRADING_ENABLED was requested and ignored. Live orders require a manually armed trial, not this flag.");
   }
   const manageGraph = new DeskGraph(input.book, "management");
   let openedId: string | null = null;
@@ -440,6 +443,7 @@ export async function orchestrate(input: {
           ? evaluateRisk(discovery.proposal, account, positions, equityOf(account, positions), input.config)
           : null;
         if (
+          paperFill &&
           quote &&
           decision &&
           (decision.outcome === "APPROVE" || decision.outcome === "APPROVE_WITH_REDUCED_SIZE") &&
@@ -489,6 +493,7 @@ export async function orchestrate(input: {
       }
       if (
         openedId == null &&
+        paperFill &&
         risk &&
         (risk.outcome === "APPROVE" || risk.outcome === "APPROVE_WITH_REDUCED_SIZE") &&
         discovery.proposal.symbol &&

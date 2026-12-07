@@ -1,0 +1,587 @@
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { test } from "node:test";
+import { createDeskWorker } from "./worker.ts";
+import { assessTrial, TRIAL_MS, UNLOCK_VALUE } from "./live/gate.ts";
+import { DELTA_INDIA_INR_PER_USD, usdFromInr } from "./live/fx.ts";
+import { createDeltaExchange } from "./live/http.ts";
+import { clientOrderId, entryOrder, protectionOrder } from "./live/orders.ts";
+import { probeAccount } from "./live/probe.ts";
+import { liveProductAllowed } from "./live/product.ts";
+import { reconcile, stopCoversPosition } from "./live/reconcile.ts";
+import { signaturePreimage, signDelta, redact } from "./live/sign.ts";
+import { liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
+import { marginModeFromSubaccounts } from "./live/margin.ts";
+import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
+import { selectInrFuturesWallet } from "./live/wallet.ts";
+
+const walletRow = {
+  asset_symbol: "INR",
+  available_balance: "100000",
+  balance: "250000",
+  user_id: 42,
+};
+
+const shortRow = {
+  product_id: 27,
+  product_symbol: "BTCUSD",
+  size: -4,
+  margin_mode: "isolated",
+  entry_price: "100",
+  realized_pnl: "0",
+  unrealized_pnl: "0",
+  realized_funding: "0",
+};
+
+function pendingStop(size: number) {
+  return {
+    id: 1,
+    product_id: 27,
+    client_order_id: "stop",
+    stop_order_type: "stop_loss_order",
+    reduce_only: "true",
+    side: "buy",
+    size,
+    state: "pending",
+  };
+}
+
+function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
+  return {
+    apiBase: "https://api.india.delta.exchange",
+    now: 1_700_000_000_000,
+    cycleBucket: 1,
+    trialId: "current",
+    entriesAllowed: true,
+    kill: false,
+    armedAvailableInr: 100_000,
+    armedTotalInr: 250_000,
+    heldSymbol: null,
+    heldStopUsd: null,
+    tickSize: null,
+    symbol: "BTCUSD",
+    productId: 27,
+    settlingAsset: "USD",
+    quotingAsset: "USD",
+    contractType: "perpetual_futures",
+    notionalType: "vanilla",
+    tradable: true,
+    tradableReason: null,
+    entryUsd: 10,
+    stopUsd: 11,
+    takeProfitUsd: 9,
+    contractValue: 1,
+    initialMargin: 0.5,
+    exchangeLeverageCap: 2,
+    configuredLeverageCap: 2,
+    feeRate: 0.0005,
+    fundingRate: 0.0001,
+    slippageBps: 5,
+    minQty: 1,
+    maxQty: null,
+    riskApproved: true,
+    riskApprovedQty: 10_000,
+    ...patch,
+  };
+}
+
+function scripted(handler: (call: LiveCall) => unknown | undefined) {
+  const calls: LiveCall[] = [];
+  return {
+    calls,
+    exchange: {
+      async call(input: LiveCall) {
+        calls.push(input);
+        const custom = handler(input);
+        if (custom !== undefined) return { success: true, result: custom };
+        if (input.path === "/v2/sub_accounts") {
+          return {
+            success: true,
+            result: [{ id: 42, margin_mode: "isolated", is_sub_account: false, account_name: "Main" }],
+          };
+        }
+        return { success: true, result: null };
+      },
+    },
+  };
+}
+
+test("signature preimage matches the Delta India method timestamp path query body string", () => {
+  const preimage = signaturePreimage({
+    method: "post",
+    timestamp: "1700000000",
+    path: "/v2/orders",
+    body: '{"size":1}',
+  });
+  assert.equal(preimage, "POST1700000000/v2/orders{\"size\":1}");
+  const secret = "test-secret";
+  assert.equal(signDelta(secret, preimage), createHmac("sha256", secret).update(preimage).digest("hex"));
+  assert.deepEqual(redact({ api_key: "k", signature: "s", nested: { secret: "x" }, size: 1 }), {
+    api_key: "[redacted]",
+    signature: "[redacted]",
+    nested: { secret: "[redacted]" },
+    size: 1,
+  });
+});
+
+test("the signed client sends the key and signature and does not put the secret in the request", async () => {
+  let seen: { url: string; headers: Headers; body: string | undefined } | null = null;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    seen = {
+      url: String(url),
+      headers: new Headers(init?.headers),
+      body: typeof init?.body === "string" ? init.body : undefined,
+    };
+    return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+  };
+  const exchange = createDeltaExchange({
+    apiBase: "https://api.india.delta.exchange",
+    apiKey: "key-1",
+    apiSecret: "secret-1",
+    now: () => 1_700_000_000_000,
+    fetchImpl,
+  });
+  await exchange.call({ method: "GET", path: "/v2/wallet/balances" });
+  assert.ok(seen);
+  const captured = seen as { url: string; headers: Headers; body: string | undefined };
+  assert.equal(captured.headers.get("api-key"), "key-1");
+  assert.equal(captured.url.includes("secret-1"), false);
+  assert.equal((captured.body ?? "").includes("secret-1"), false);
+  assert.equal(captured.headers.get("signature")?.includes("secret-1"), false);
+  assert.equal(captured.headers.get("timestamp"), "1700000000");
+});
+
+test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
+  assert.equal(DELTA_INDIA_INR_PER_USD, 85);
+  assert.equal(Math.round(usdFromInr(15_000) * 100) / 100, 176.47);
+  const wallet = selectInrFuturesWallet([
+    { asset_symbol: "USD", available_balance: "999999", balance: "999999", user_id: 1 },
+    walletRow,
+  ]);
+  assert.ok(!("error" in wallet));
+  if ("error" in wallet) return;
+  assert.equal(wallet.available, 100_000);
+  assert.equal(wallet.asset, "INR");
+  const usdOnly = selectInrFuturesWallet([{ asset_symbol: "USD", available_balance: "100", balance: "100", user_id: 7 }]);
+  assert.ok(!("error" in usdOnly));
+  if ("error" in usdOnly) return;
+  assert.equal(usdOnly.available, 8_500);
+  assert.equal(usdOnly.asset, "USD");
+  const duplicate = selectInrFuturesWallet([walletRow, { ...walletRow, user_id: 9 }]);
+  assert.equal("error" in duplicate && duplicate.error.includes("More than one"), true);
+  const empty = selectInrFuturesWallet([{ ...walletRow, available_balance: "0" }]);
+  assert.equal("error" in empty && empty.error.includes("zero"), true);
+  assert.equal(liveLeverage({ configuredCap: 50, exchangeCap: 100 }), 2);
+  assert.equal(marginBudget(10_000), 500);
+
+  const cases = [
+    { available: 10_000, qty: 1, margin: 425, notional: 850, loss: 85.935 },
+    { available: 50_000, qty: 5, margin: 2125, notional: 4250, loss: 429.675 },
+    { available: 100_000, qty: 11, margin: 4675, notional: 9350, loss: 945.285 },
+  ];
+  for (const row of cases) {
+    const sized = sizeIsolatedShort({
+      availableInr: row.available,
+      leverage: 2,
+      entryUsd: 10,
+      stopUsd: 11,
+      contractValue: 1,
+      feeRate: 0.0005,
+      fundingRate: 0.0001,
+      minQty: 1,
+      maxQty: null,
+      riskApprovedQty: 10_000,
+    });
+    assert.ok(!("error" in sized));
+    if ("error" in sized) return;
+    assert.equal(sized.qty, row.qty);
+    assert.equal(sized.leverage, 2);
+    assert.equal(sized.marginInr, row.margin);
+    assert.equal(sized.notionalInr, row.notional);
+    assert.equal(sized.notionalInr, sized.marginInr * sized.leverage);
+    assert.ok(Math.abs(sized.plannedLossInr - row.loss) < 1e-9);
+    assert.ok(sized.plannedLossInr < sized.marginInr);
+  }
+  const btc = sizeIsolatedShort({
+    availableInr: 10_000,
+    leverage: 2,
+    entryUsd: 100_000,
+    stopUsd: 102_000,
+    contractValue: 0.001,
+    feeRate: 0.0005,
+    fundingRate: 0.0001,
+    minQty: 1,
+    maxQty: null,
+    riskApprovedQty: 10_000,
+  });
+  assert.equal("error" in btc, true);
+  const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000 });
+  assert.equal(dropped.measured, true);
+  if (dropped.measured) assert.equal(dropped.breached, true);
+  const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000 });
+  assert.equal(unchanged.measured, true);
+  if (unchanged.measured) assert.equal(unchanged.breached, false);
+  assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000 }).measured, false);
+  assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
+  assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
+  const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42);
+  assert.equal("marginMode" in mode && mode.marginMode, "isolated");
+  assert.equal("error" in marginModeFromSubaccounts([{ id: 7, margin_mode: "isolated" }], 42), true);
+});
+
+test("order payloads match the documented limit, stop, reduce-only, and IOC fields", () => {
+  assert.deepEqual(entryOrder({ productId: 27, qty: 3, limitPrice: "99.95", clientOrderId: "entry-1" }), {
+    product_id: 27,
+    size: 3,
+    side: "sell",
+    order_type: "limit_order",
+    limit_price: "99.95",
+    time_in_force: "ioc",
+    reduce_only: "false",
+    client_order_id: "entry-1",
+  });
+  assert.deepEqual(
+    protectionOrder({
+      productId: 27,
+      qty: 3,
+      stopPrice: "11",
+      limitPrice: "11.0055",
+      kind: "stop_loss_order",
+      clientOrderId: "stop-1",
+    }),
+    {
+      product_id: 27,
+      size: 3,
+      side: "buy",
+      order_type: "limit_order",
+      limit_price: "11.0055",
+      stop_order_type: "stop_loss_order",
+      stop_price: "11",
+      stop_trigger_method: "mark_price",
+      time_in_force: "gtc",
+      reduce_only: "true",
+      client_order_id: "stop-1",
+    },
+  );
+  assert.equal(
+    stopCoversPosition(
+      {
+        id: 1,
+        clientOrderId: "s",
+        productId: 27,
+        stopOrderType: "stop_loss_order",
+        reduceOnly: true,
+        side: "buy",
+        size: 4,
+        state: "pending",
+      },
+      { productId: 27, size: -4 },
+    ),
+    true,
+  );
+  assert.equal(
+    stopCoversPosition(
+      {
+        id: 1,
+        clientOrderId: "s",
+        productId: 27,
+        stopOrderType: "stop_loss_order",
+        reduceOnly: true,
+        side: "buy",
+        size: 4,
+        state: "",
+      },
+      { productId: 27, size: -4 },
+    ),
+    false,
+  );
+});
+
+test("a rejected proposal and a non-isolated account never reach the order endpoint", async () => {
+  const rejected = scripted((call) => {
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const report = await runLiveSession(rejected.exchange, intent({ riskApproved: false }));
+  assert.equal(report.status, "risk-rejected");
+  assert.equal(rejected.calls.some((call) => call.method === "POST"), false);
+
+  const portfolio = scripted((call) => {
+    if (call.path === "/v2/sub_accounts") return [{ id: 42, margin_mode: "portfolio", is_sub_account: false }];
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const blocked = await runLiveSession(portfolio.exchange, intent());
+  assert.equal(blocked.status, "blocked");
+  assert.equal(portfolio.calls.some((call) => call.method !== "GET"), false);
+  assert.equal(blocked.error?.includes("not isolated"), true);
+});
+
+test("an expired trial does not enter, and a protected short is not force-closed", async () => {
+  const expired = scripted((call) => {
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const blocked = await runLiveSession(expired.exchange, intent({ entriesAllowed: false }));
+  assert.equal(blocked.status, "entries-blocked");
+  assert.equal(expired.calls.some((call) => call.method === "POST"), false);
+  assert.equal(
+    assessTrial({
+      unlock: UNLOCK_VALUE,
+      now: 5_000 + TRIAL_MS,
+      killed: false,
+      trial: {
+        id: "current",
+        armedAt: 5_000,
+        expiresAt: 5_000 + TRIAL_MS,
+        killedAt: null,
+        releasedAt: null,
+        armedAvailableInr: 100_000,
+        armedTotalInr: null,
+      },
+    }).entriesAllowed,
+    false,
+  );
+
+  const held = scripted((call) => {
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined") return [{ ...shortRow, unrealized_pnl: "1" }];
+    if (call.path === "/v2/orders") return [pendingStop(4)];
+    return undefined;
+  });
+  const kept = await runLiveSession(held.exchange, intent({ entriesAllowed: false, riskApproved: true }));
+  assert.equal(kept.status, "protected");
+  assert.equal(held.calls.some((call) => call.method === "POST"), false);
+  assert.deepEqual(
+    held.calls.slice(0, 4).map((call) => call.method),
+    ["GET", "GET", "GET", "GET"],
+  );
+});
+
+test("kill is flattened only when the position read is flat, otherwise it stays unprotected", async () => {
+  let covers = 0;
+  const kill = scripted((call) => {
+    if (call.method === "POST" && call.body?.time_in_force === "ioc") covers += 1;
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined") return [shortRow];
+    if (call.path === "/v2/orders") return [pendingStop(4)];
+    if (call.path === "/v2/positions") return covers > 0 ? { size: 0, entry_price: "100" } : { size: -4 };
+    return undefined;
+  });
+  const killed = await runLiveSession(kill.exchange, intent({ kill: true, stopUsd: 110, symbol: "BTCUSD" }));
+  assert.equal(killed.status, "flattened");
+  assert.equal(killed.positionSize, 0);
+  const flat = kill.calls.find((call) => call.method === "POST" && call.body?.reduce_only === "true");
+  assert.equal(flat?.body?.side, "buy");
+  assert.equal(flat?.body?.order_type, "limit_order");
+  assert.equal(flat?.body?.time_in_force, "ioc");
+
+  const missed = scripted((call) => {
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined") return [shortRow];
+    if (call.path === "/v2/orders") return [pendingStop(4)];
+    if (call.path === "/v2/positions") return { size: -4 };
+    return undefined;
+  });
+  const open = await runLiveSession(missed.exchange, intent({ kill: true }));
+  assert.equal(open.status, "unprotected");
+  assert.equal(open.alert?.includes("UNPROTECTED"), true);
+  assert.equal(open.alert?.includes("retry"), true);
+  assert.equal(missed.calls.filter((call) => call.method === "POST" && call.path === "/v2/orders").length, KILL_ATTEMPTS);
+  const again = await runLiveSession(missed.exchange, intent({ kill: true }));
+  assert.equal(again.status, "unprotected");
+  assert.equal(missed.calls.filter((call) => call.method === "POST" && call.path === "/v2/orders").length, KILL_ATTEMPTS * 2);
+});
+
+test("a partial fill is protected only for the filled size, and a duplicate client id is not resent", async () => {
+  let stopSize = 0;
+  const partial = scripted((call) => {
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined") return [];
+    if (call.path.startsWith("/v2/orders/client_order_id/")) return null;
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return { leverage: "200" };
+    if (call.body?.side === "sell") {
+      const size = Number(call.body.size);
+      return { id: 7, size, unfilled_size: size - 4 };
+    }
+    if (call.body?.stop_order_type === "stop_loss_order") {
+      stopSize = Number(call.body.size);
+      return { id: 8 };
+    }
+    if (call.path === "/v2/orders") {
+      return stopSize ? [{ ...pendingStop(stopSize), product_id: 27 }] : [];
+    }
+    return undefined;
+  });
+  const opened = await runLiveSession(partial.exchange, intent());
+  assert.equal(opened.status, "protected");
+  assert.equal(stopSize, 4);
+  assert.equal(opened.positionSize, -4);
+  const stop = partial.calls.find((call) => call.body?.stop_order_type === "stop_loss_order");
+  assert.equal(stop?.body?.size, 4);
+  assert.equal(partial.calls.some((call) => call.path === "/v2/users/margin_mode"), false);
+  const leverage = partial.calls.find((call) => call.method === "POST" && call.path.endsWith("/orders/leverage"));
+  assert.equal(leverage?.body?.leverage, "2");
+
+  const id = clientOrderId("current", "BTCUSD", 1, "entry");
+  const duplicate = scripted((call) => {
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    if (call.path.startsWith("/v2/orders/client_order_id/")) return { id: 55, client_order_id: id };
+    return undefined;
+  });
+  const skipped = await runLiveSession(duplicate.exchange, intent());
+  assert.equal(skipped.status, "skip-duplicate");
+  assert.equal(duplicate.calls.some((call) => call.method === "POST" && call.path === "/v2/orders"), false);
+});
+
+test("startup reconciliation refuses a new entry while a short is already open", async () => {
+  const phases: string[] = [];
+  const worker = createDeskWorker({
+    intervalMs: 60_000,
+    schedule: () => ({ cancel() {} }),
+    run: async (phase) => {
+      phases.push(phase);
+    },
+  });
+  await worker.start();
+  worker.stop();
+  assert.deepEqual(phases.slice(0, 2), ["manage", "full"]);
+
+  const existing = scripted((call) => {
+    if (call.path === "/v2/profile") return { margin_mode: "isolated" };
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined") return [shortRow];
+    if (call.path === "/v2/orders") return [];
+    if (call.path === "/v2/positions") return { size: 0 };
+    return undefined;
+  });
+  const managed = await runLiveSession(existing.exchange, intent({ riskApproved: true }));
+  assert.equal(existing.calls.some((call) => call.body?.side === "sell"), false);
+  assert.equal(existing.calls[0]?.method, "GET");
+  assert.ok(managed.status === "flattened" || managed.status === "unprotected" || managed.status === "stop-restored");
+
+  const naked = reconcile({
+    positions: [
+      {
+        productId: 27,
+        symbol: "BTCUSD",
+        size: -2,
+        marginMode: "isolated",
+        entryPrice: 100,
+        realizedPnl: 0,
+        unrealizedPnl: 0,
+        realizedFunding: 0,
+        markPrice: 11,
+        contractValue: 1,
+      },
+    ],
+    orders: [],
+    entryClientId: "abc",
+  });
+  assert.equal(naked.action, "needs-stop");
+  assert.equal(
+    liveProductAllowed({
+      apiBase: "https://api.delta.exchange",
+      settlingAsset: "USD",
+      quotingAsset: "USD",
+      contractType: "perpetual_futures",
+      notionalType: "vanilla",
+      tradable: true,
+      tradableReason: null,
+    }).ok,
+    false,
+  );
+});
+
+test("the read-only probe never places or cancels an order", async () => {
+  const calls: LiveCall[] = [];
+  const btc = {
+    id: 27,
+    symbol: "BTCUSD",
+    contract_type: "perpetual_futures",
+    notional_type: "vanilla",
+    contract_value: "0.001",
+    settling_asset: { symbol: "USD" },
+    quoting_asset: { symbol: "USD" },
+    state: "live",
+  };
+  const report = await probeAccount(
+    {
+      async call(input) {
+        calls.push(input);
+        if (input.method !== "GET") throw new Error("probe sent a write");
+        if (input.path === "/v2/sub_accounts") {
+          return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
+        }
+        if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
+        if (input.path === "/v2/positions/margined") return { success: true, result: [shortRow] };
+        if (input.path === "/v2/products") return { success: true, result: [btc] };
+        if (input.path === "/v2/products/BTCUSD") return { success: true, result: btc };
+        if (input.path.endsWith("/orders/leverage")) return { success: true, result: { leverage: "2" } };
+        return { success: true, result: [] };
+      },
+    },
+    27,
+  );
+  assert.equal(report.readOnly, true);
+  assert.equal(report.suitable, false);
+  assert.equal(report.positionCount, 1);
+  assert.equal(report.marginMode, "isolated");
+  assert.equal(report.leverage, "2");
+  assert.equal(report.product?.symbol, "BTCUSD");
+  assert.equal(report.product?.settlingAsset, "USD");
+  assert.equal(report.product?.contractValue, "0.001");
+  assert.equal(report.host, "https://api.india.delta.exchange");
+  assert.equal(calls.every((call) => call.method === "GET"), true);
+  assert.equal(calls.some((call) => call.path === "/v2/products"), true);
+  assert.equal(calls.some((call) => call.path === "/v2/profile"), false);
+  assert.equal(calls.some((call) => call.path === "/v2/sub_accounts"), true);
+  assert.equal(JSON.stringify(report).includes("secret"), false);
+});
+
+test("an unmeasured wallet total blocks a new entry and an open loss is not taken from the API pnl fields", async () => {
+  const blind = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const blocked = await runLiveSession(blind.exchange, intent({ armedTotalInr: null }));
+  assert.equal(blocked.status, "blocked");
+  assert.match(blocked.error ?? "", /Position pnl fields are not used/);
+  assert.equal(blind.calls.some((call) => call.method === "POST"), false);
+  assert.equal(blind.calls.some((call) => call.path === "/v2/profile"), false);
+
+  const rich = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "96000", available_balance: "96000" }];
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const halted = await runLiveSession(rich.exchange, intent({ armedAvailableInr: 100_000, armedTotalInr: 100_000 }));
+  assert.equal(halted.status, "daily-loss");
+  assert.equal(rich.calls.some((call) => call.method === "POST"), false);
+
+  const marked = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [walletRow];
+    if (call.path === "/v2/positions/margined") {
+      return [{ ...shortRow, size: -100, entry_price: "10", mark_price: "11", contract_value: "1", realized_pnl: "-999999" }];
+    }
+    if (call.path === "/v2/orders") return [pendingStop(100)];
+    return undefined;
+  });
+  const held = await runLiveSession(marked.exchange, intent({ entriesAllowed: false }));
+  assert.equal(held.status, "protected");
+  assert.equal(held.realizedPnlUsd, null);
+  assert.match(held.alert ?? "", /DAILY LOSS/);
+  assert.equal(marked.calls.some((call) => call.method === "POST"), false);
+});

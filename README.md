@@ -1,10 +1,10 @@
 # Shortline
 
-Paper-only, seven-agent SHORT desk for Delta Exchange perpetual futures.
+Seven-agent SHORT desk for Delta Exchange India perpetual futures.
 
-The desk reads the public Delta universe. It does not ship a symbol watchlist and it does not use BTC or ETH as a benchmark. Seven deterministic agents share one typed book. A separate risk engine can approve, shrink, queue, reject, or halt. No code path places an exchange order.
+Paper is the default. `LIVE_TRADING_ENABLED` is hard-locked to `false` in `resolveConfig`. A requested `true` is recorded on the view and ignored. Live orders are a separate adapter. They stay off until three things are true at once: `DESK_LIVE_UNLOCK=I_UNDERSTAND_LIVE_RISK`, read-and-trade API keys in the environment, and a manual `ARM LIVE TRIAL` confirmation. That arm lasts 60 minutes. It does not place an order by itself.
 
-`LIVE_TRADING_ENABLED` is hard-locked to `false` in `resolveConfig`. A requested `true` is recorded on the view and ignored.
+The public Delta India catalog checked on 2026-12-07 listed 251 live perpetuals, all vanilla and all USD-settled. There was no INR-settled futures symbol. Margin in rupees uses Delta India's fixed platform rate of 1 USD = 85 INR. BTC and ETH spot crosses are not used. USD settlement on the India host is the verified exception.
 
 ## What the desk does
 
@@ -29,7 +29,7 @@ cp .env.example .env
 npm run dev
 ```
 
-`npm run dev` applies migrations, starts the dev server, and starts the paper worker in that same process. Close the browser and the worker keeps cycling.
+`npm run dev` is the only laptop command. It serves the dashboard and starts the one worker in that same process. Do not also run `npm run desk:worker` on the laptop. Close the browser and the worker keeps cycling. On a VPS, systemd runs `node .output/server/index.mjs` from `npm run build:vps` and nothing else. That one process is the dashboard, the health check, and the worker. Deployment does not arm a trial.
 
 Manual controls on the desk:
 
@@ -49,13 +49,15 @@ npm run build
 
 | Mode | Command | When |
 |---|---|---|
-| With the app | `npm run dev` | Local and preview. Vite starts the worker after the database is ready. |
-| Production server boot | Nitro plugin `server/plugins/shortline-worker.ts` | A long-running Node server. |
-| Separate process | `npm run desk:worker` | When the web process should not own the loop. |
+| With the app | `npm run dev` | Laptop and preview. One process: dashboard plus the only cycle executor. |
+| VPS | `npm run build:vps`, then `node .output/server/index.mjs` | Dashboard, `/api/health`, and the only worker. Do not also run `desk:worker`. |
+| Headless loop | `npm run desk:worker` | Only when no `npm run dev` and no VPS server is running against the same database. |
 
 `DESK_CYCLE_MS` is the interval (minimum 15000, default 60000). The first pass is management only. Discovery starts after that pass resolves. Cycles share one in-process promise chain, so a slow pass is not overlapped by the next tick.
 
-A database lease (`desk_runtime.owner`, `lease_until`) makes a second OS process skip the cycle. This is single-instance locking. It is not a multi-node scheduler. Do not run two workers against one book on purpose: the loser skips, it does not coordinate orders, and there are no orders.
+A database lease (`desk_runtime.owner`, `lease_until`) makes a second OS process skip the cycle. This is single-instance locking. It is not a multi-node scheduler. Do not run two workers against one book. The live adapter uses that same lease: only the process that owns the cycle can send an order.
+
+VPS install, backups, and the live arming steps are in [deploy/OPERATIONS.md](deploy/OPERATIONS.md).
 
 Shutdown releases the lease on `SIGINT` / `SIGTERM`. It does not exit the web process.
 
