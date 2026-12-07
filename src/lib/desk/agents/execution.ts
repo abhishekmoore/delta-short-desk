@@ -1,3 +1,5 @@
+import { allInCost, qtyForBudget } from "../costs.ts";
+import { alignShortPrices } from "../specs.ts";
 import { clamp } from "../math.ts";
 import type { Account, DeskConfig, Quote, TechnicalReport, TokenProfile, TradeProposal } from "../types.ts";
 
@@ -34,6 +36,11 @@ export function proposeShort(
     riskReward: null,
     contractValue: quote?.contractValue ?? null,
     riskFrac: null,
+    feeBps: quote?.feeBps ?? null,
+    slippageBps: null,
+    maxExchangeLeverage: quote?.maxExchangeLeverage ?? null,
+    positionSizeLimit: quote?.positionSizeLimit ?? null,
+    minOrderSize: quote?.minOrderSize ?? null,
     reasons: [],
     management: [
       "Open shorts stay under this agent while discovery continues.",
@@ -64,17 +71,37 @@ export function proposeShort(
     return { ...base, action: "REJECT", reasons: ["ATR is unavailable. No stop can be placed."] };
   }
 
-  const entry = quote.bid > 0 ? quote.bid : quote.mark;
-  const stop = entry + technical.atr * 1.6;
+  if (quote.tradable === false) {
+    return { ...base, action: "REJECT", reasons: [quote.tradableReason ?? "Contract spec is not tradable."] };
+  }
+  if (!(quote.contractValue > 0) || !(quote.tickSize > 0)) {
+    return { ...base, action: "REJECT", reasons: ["Contract value or tick size is missing."] };
+  }
+
+  const rawEntry = quote.bid > 0 ? quote.bid : quote.mark;
+  const rawStop = rawEntry + technical.atr * 1.6;
+  const rawRisk = rawStop - rawEntry;
+  if (!(rawRisk > 0)) {
+    return { ...base, action: "REJECT", reasons: ["Stop distance is not positive."] };
+  }
+  const rawTp1 = rawEntry - rawRisk * 1.4;
+  const rawTp2 = rawEntry - rawRisk * 2.4;
+  const aligned = alignShortPrices(rawEntry, rawStop, rawTp1, rawTp2, quote.tickSize);
+  const entry = aligned.entry;
+  const stop = aligned.stop;
+  const tp1 = aligned.tp1;
+  const tp2 = aligned.tp2;
   const riskPerUnit = stop - entry;
-  if (!(riskPerUnit > 0) || riskPerUnit / entry > 0.12) {
+  if (!(riskPerUnit > 0) || riskPerUnit / entry > 0.12 || !(tp1 < entry) || !(tp2 < tp1)) {
     return {
       ...base,
       action: "WAIT",
       entry,
       stop,
+      tp1,
+      tp2,
       reasons: [
-        `Stop would sit ${(riskPerUnit / entry * 100).toFixed(1)}% away. That is too wide to call a located short. Passing.`,
+        `Stop would sit ${((riskPerUnit / Math.max(entry, 1)) * 100).toFixed(1)}% away after the tick align. Passing.`,
       ],
     };
   }
@@ -96,30 +123,44 @@ export function proposeShort(
     config.minRiskFrac,
     config.maxRiskFrac,
   );
+  const feeBps = quote.feeBps > 0 ? quote.feeBps : config.feeBps;
+  const slipBps = config.slippageBps;
   const planned = equity * riskFrac;
-  const rawQty = planned / (riskPerUnit * quote.contractValue);
-  const qty = Math.floor(rawQty);
-  if (qty < 1) {
+  const qty = qtyForBudget({
+    entry,
+    stop,
+    contractValue: quote.contractValue,
+    feeBps,
+    slippageBps: slipBps,
+    budget: planned,
+  });
+  if (qty < Math.max(1, quote.minOrderSize || 1)) {
     return {
       ...base,
       action: "REJECT",
       entry,
       stop,
       riskFrac,
-      reasons: ["Dynamic risk budget cannot fund one contract at this stop."],
+      feeBps,
+      slippageBps: slipBps,
+      reasons: ["Dynamic all-in risk budget cannot fund the minimum order at this stop."],
     };
   }
+  const levCap = Math.min(config.maxLeverage, quote.maxExchangeLeverage > 0 ? quote.maxExchangeLeverage : 1);
   const notional = qty * quote.contractValue * entry;
   let leverage = 1;
-  while (notional / leverage > equity * config.maxMarginUtil && leverage < config.maxLeverage) {
+  while (notional / leverage > equity * config.maxMarginUtil && leverage < levCap) {
     leverage += 1;
   }
   const margin = notional / leverage;
-  const fees = notional * (config.feeBps / 10_000) * 2;
-  const slip = ((quote.ask - quote.bid) / 2) * qty * quote.contractValue;
-  const plannedAllIn = riskPerUnit * qty * quote.contractValue + fees + slip;
-  const tp1 = entry - riskPerUnit * 1.4;
-  const tp2 = entry - riskPerUnit * 2.4;
+  const cost = allInCost({
+    entry,
+    stop,
+    qty,
+    contractValue: quote.contractValue,
+    feeBps,
+    slippageBps: slipBps,
+  });
 
   return {
     ...base,
@@ -133,16 +174,21 @@ export function proposeShort(
     qty,
     leverage,
     margin,
-    plannedLoss: plannedAllIn,
-    fees,
-    slippageUsd: slip,
+    plannedLoss: cost.plannedLoss,
+    fees: cost.entryFee + cost.exitFee,
+    slippageUsd: cost.slippageUsd,
     riskReward: Number((1.4).toFixed(2)),
     contractValue: quote.contractValue,
     riskFrac,
+    feeBps,
+    slippageBps: slipBps,
+    maxExchangeLeverage: levCap,
+    positionSizeLimit: quote.positionSizeLimit,
+    minOrderSize: quote.minOrderSize,
     reasons: [
-      `Confirmed 15m/1h/4h short. Entry is the bid ${entry}. Stop ${stop.toFixed(6)} is 1.6 ATR above.`,
-      `Risk fraction ${(riskFrac * 100).toFixed(2)}% reflects quality, volatility, liquidity, drawdown, and recorded token results.`,
-      `Planned loss including fees and half-spread is ${plannedAllIn.toFixed(2)}.`,
+      `Confirmed 15m/1h/4h short. Entry ${entry} is the bid, tick-aligned. Stop ${stop} is 1.6 ATR above.`,
+      `Risk fraction ${(riskFrac * 100).toFixed(2)}%. All-in planned loss ${cost.plannedLoss.toFixed(2)} includes price risk, both fees, and ${slipBps} bps slippage per side.`,
+      `Exchange leverage cap is ${levCap}x. Slippage is a configured assumption, not a measured impact curve.`,
     ],
   };
 }

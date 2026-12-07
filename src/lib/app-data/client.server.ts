@@ -278,7 +278,9 @@ function tokenIdentityKey(token: string): string {
             .digest("base64url");
         }
       }
-    } catch {}
+    } catch {
+      // Malformed gate token: fall through to hashing the raw value.
+    }
   }
   return createHash("sha256").update(token).digest("base64url");
 }

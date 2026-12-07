@@ -1,16 +1,17 @@
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
 import { freshAccount } from "./paper.ts";
 import type { Book } from "./orchestrate.ts";
-import type { Account, DeskView, PaperPosition, QueuedProposal, TokenProfile } from "./types.ts";
+import { emptyRuntime } from "./health.ts";
+import type { Account, DeskView, PaperPosition, QueuedProposal, RuntimeSnapshot, TokenProfile } from "./types.ts";
 
 function asJson<T>(value: unknown): T {
   if (typeof value === "string") return JSON.parse(value) as T;
   return value as T;
 }
 
-export async function loadBook(startingEquity: number): Promise<Book> {
-  const sql = await getSql();
-  const accounts = await sql.query<{
+export async function loadBook(startingEquity: number, sql?: Sql): Promise<Book> {
+  const db = sql ?? (await getSql());
+  const accounts = await db.query<{
     cash: number;
     realized_pnl: number;
     peak_equity: number;
@@ -30,17 +31,17 @@ export async function loadBook(startingEquity: number): Promise<Book> {
         feesPaid: Number(accounts[0].fees_paid),
       }
     : freshAccount(startingEquity);
-  const positionRows = await sql.query<{ payload: unknown }>(
+  const positionRows = await db.query<{ payload: unknown }>(
     "select payload from paper_position order by updated_at asc",
   );
-  const memoryRows = await sql.query<{ payload: unknown }>("select payload from token_memory");
-  const queueRows = await sql.query<{ payload: unknown }>(
+  const memoryRows = await db.query<{ payload: unknown }>("select payload from token_memory");
+  const queueRows = await db.query<{ payload: unknown }>(
     "select payload from trade_queue order by created_at asc",
   );
   return {
     account,
-    positions: positionRows.map((row) => asJson<PaperPosition>(row.payload)),
-    profiles: memoryRows.map((row) => asJson<TokenProfile>(row.payload)),
+    positions: positionRows.map((row) => normalizePosition(asJson<PaperPosition>(row.payload))),
+    profiles: memoryRows.map((row) => normalizeProfile(asJson<TokenProfile>(row.payload))),
     queue: queueRows.map((row) => asJson<QueuedProposal>(row.payload)),
   };
 }
@@ -55,8 +56,19 @@ export async function loadSnapshot(): Promise<DeskView | null> {
   return asJson<DeskView>(rows[0].payload);
 }
 
-export async function saveCycle(book: Book, view: DeskView): Promise<void> {
-  const sql = await getSql();
+export async function saveCycle(
+  book: Book,
+  view: DeskView,
+  runtime?: RuntimeSnapshot,
+  sql?: Sql,
+): Promise<void> {
+  const db = sql ?? (await getSql());
+  await db.transaction(async (tx) => {
+    await writeCycle(tx, book, view, runtime);
+  });
+}
+
+async function writeCycle(sql: Sql, book: Book, view: DeskView, runtime?: RuntimeSnapshot): Promise<void> {
   const nowIso = view.generatedAt;
   await sql.query(
     `insert into paper_account (id, cash, realized_pnl, peak_equity, halted, halt_reason, fees_paid, updated_at)
@@ -138,6 +150,7 @@ export async function saveCycle(book: Book, view: DeskView): Promise<void> {
   );
   await sql.query("delete from agent_report where cycle_at < now() - interval '2 days'");
   await sql.query("delete from audit_event where created_at < now() - interval '2 days'");
+  if (runtime) await writeRuntime(sql, runtime, nowIso);
 }
 
 export async function clearHaltFlag(): Promise<void> {
@@ -145,4 +158,126 @@ export async function clearHaltFlag(): Promise<void> {
   await sql.query(
     "update paper_account set halted = false, halt_reason = null, updated_at = now() where id = 'primary'",
   );
+}
+
+async function writeRuntime(sql: Sql, runtime: RuntimeSnapshot, nowIso: string): Promise<void> {
+  await sql.query(
+    `insert into desk_runtime (
+       id, heartbeat_at, last_management_at, last_discovery_at, last_ticker_at, last_candle_at,
+       recovery_ok, entries_blocked, cycle_status, owner, detail
+     ) values ('primary', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     on conflict (id) do update set
+       heartbeat_at = excluded.heartbeat_at,
+       last_management_at = coalesce(excluded.last_management_at, desk_runtime.last_management_at),
+       last_discovery_at = coalesce(excluded.last_discovery_at, desk_runtime.last_discovery_at),
+       last_ticker_at = coalesce(excluded.last_ticker_at, desk_runtime.last_ticker_at),
+       last_candle_at = coalesce(excluded.last_candle_at, desk_runtime.last_candle_at),
+       recovery_ok = excluded.recovery_ok,
+       entries_blocked = excluded.entries_blocked,
+       cycle_status = excluded.cycle_status,
+       owner = coalesce(excluded.owner, desk_runtime.owner),
+       detail = excluded.detail`,
+    [
+      runtime.heartbeatAt ?? nowIso,
+      runtime.lastManagementAt,
+      runtime.lastDiscoveryAt,
+      runtime.lastTickerAt,
+      runtime.lastCandleAt,
+      runtime.recoveryOk,
+      runtime.entriesBlocked,
+      runtime.cycleStatus,
+      runtime.owner,
+      runtime.detail,
+    ],
+  );
+}
+
+export async function loadRuntime(sql?: Sql): Promise<RuntimeSnapshot> {
+  const db = sql ?? (await getSql());
+  const rows = await db.query<{
+    heartbeat_at: string | Date | null;
+    last_management_at: string | Date | null;
+    last_discovery_at: string | Date | null;
+    last_ticker_at: string | Date | null;
+    last_candle_at: string | Date | null;
+    recovery_ok: boolean;
+    entries_blocked: boolean;
+    cycle_status: string;
+    owner: string | null;
+    detail: string | null;
+  }>("select * from desk_runtime where id = 'primary'");
+  const row = rows[0];
+  if (!row) return emptyRuntime();
+  return {
+    recoveryOk: Boolean(row.recovery_ok),
+    entriesBlocked: Boolean(row.entries_blocked),
+    heartbeatAt: iso(row.heartbeat_at),
+    lastManagementAt: iso(row.last_management_at),
+    lastDiscoveryAt: iso(row.last_discovery_at),
+    lastTickerAt: iso(row.last_ticker_at),
+    lastCandleAt: iso(row.last_candle_at),
+    cycleStatus: row.cycle_status,
+    detail: row.detail,
+    owner: row.owner,
+  };
+}
+
+export async function claimWorkerLease(owner: string, ttlMs: number, sql?: Sql): Promise<boolean> {
+  const db = sql ?? (await getSql());
+  const rows = await db.query<{ id: string }>(
+    `insert into desk_runtime (id, owner, lease_until, cycle_status, recovery_ok, entries_blocked, heartbeat_at)
+     values ('primary', $1, now() + ($2::int * interval '1 millisecond'), 'leased', false, true, now())
+     on conflict (id) do update set
+       owner = excluded.owner,
+       lease_until = excluded.lease_until,
+       heartbeat_at = now()
+     where desk_runtime.lease_until is null
+        or desk_runtime.lease_until < now()
+        or desk_runtime.owner = excluded.owner
+     returning id`,
+    [owner, ttlMs],
+  );
+  return rows.length > 0;
+}
+
+export async function releaseWorkerLease(owner: string, sql?: Sql): Promise<void> {
+  const db = sql ?? (await getSql());
+  await db.query(
+    `update desk_runtime set lease_until = now(), cycle_status = 'stopped', owner = null
+     where id = 'primary' and owner = $1`,
+    [owner],
+  );
+}
+
+function iso(value: string | Date | null): string | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value.toISOString();
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : value;
+}
+
+function normalizePosition(raw: PaperPosition): PaperPosition {
+  const fees = Number(raw.fees ?? 0);
+  const state = raw.state === "UNVERIFIED" || raw.state === "CLOSED" ? raw.state : "OPEN";
+  return {
+    ...raw,
+    state,
+    originalQty: raw.originalQty ?? raw.qty,
+    partialCloses: raw.partialCloses ?? 0,
+    entryFeesRemaining: raw.entryFeesRemaining ?? fees,
+    entrySlipRemaining: raw.entrySlipRemaining ?? 0,
+    slippagePaid: raw.slippagePaid ?? 0,
+    slippageBps: raw.slippageBps ?? 0,
+    feeBps: raw.feeBps ?? 5,
+  };
+}
+
+function normalizeProfile(raw: TokenProfile): TokenProfile {
+  return {
+    ...raw,
+    partialCloses: raw.partialCloses ?? 0,
+    feesPaid: raw.feesPaid ?? 0,
+    slippagePaid: raw.slippagePaid ?? 0,
+    notes: raw.notes ?? [],
+  };
 }

@@ -1,4 +1,6 @@
 import { pendingMigrations } from "../../scripts/migration-plan.mjs";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
 
 /** Which database backend is active. */
 export type DbSource = "neon" | "pglite";
@@ -35,6 +37,7 @@ export interface Sql {
     text: string,
     params?: unknown[],
   ): Promise<T[]>;
+  transaction<T>(fn: (sql: Sql) => Promise<T>): Promise<T>;
 }
 
 /**
@@ -70,7 +73,10 @@ const identity = (v: string) => v;
 type Run = <T>(text: string, params: unknown[]) => Promise<T[]>;
 
 /** Wrap a query runner in the tagged-template + `.query()` `Sql` surface. */
-function toSql(run: Run): Sql {
+function toSql(
+  run: Run,
+  transaction: <T>(fn: (sql: Sql) => Promise<T>) => Promise<T>,
+): Sql {
   const sql = (async <T = Record<string, unknown>>(
     strings: TemplateStringsArray,
     ...values: unknown[]
@@ -82,7 +88,15 @@ function toSql(run: Run): Sql {
   }) as unknown as Sql;
   sql.query = <T = Record<string, unknown>>(text: string, params: unknown[] = []) =>
     run<T>(text, params);
+  sql.transaction = transaction;
   return sql;
+}
+
+function pgliteDataDir(): string {
+  const fromEnv = process.env.PGLITE_DATA_DIR?.trim();
+  const dir = fromEnv ? fromEnv : path.join(process.cwd(), "data", "pglite");
+  mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
 function createNeonSql(): Promise<Sql> {
@@ -94,10 +108,35 @@ function createNeonSql(): Promise<Sql> {
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
     const pool = new Pool({ connectionString: databaseUrl });
+    const transaction = async <T>(fn: (sql: Sql) => Promise<T>): Promise<T> => {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const tx = toSql(
+          async <R>(text: string, params: unknown[]) => {
+            const res = await client.query(text, params);
+            return res.rows as R[];
+          },
+          async (nested) => nested(tx),
+        );
+        const result = await fn(tx);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // Keep the original error when the connection is already dead.
+        }
+        throw error;
+      } finally {
+        client.release();
+      }
+    };
     return toSql(async <T>(text: string, params: unknown[]) => {
       const res = await pool.query(text, params);
       return res.rows as T[];
-    });
+    }, transaction);
   })().catch((err) => {
     globalRef.__pgSqlPromise__ = undefined;
     throw err;
@@ -106,12 +145,12 @@ function createNeonSql(): Promise<Sql> {
 }
 
 async function createPgliteSql(): Promise<Sql> {
-  // Embedded Postgres, imported on demand so it never loads on the Neon path.
-  // One in-memory instance per process, shared across HMR module instances, so
-  // data survives source edits (it resets on dev-server restart).
+  // Embedded Postgres on disk so a dev-server restart keeps the paper book.
+  // Postgres (`DATABASE_URL`) is the production store. In-memory PGLite is not used.
   globalRef.__pgliteInstance__ ??= (async () => {
     const { PGlite } = await import("@electric-sql/pglite");
     const pg = new PGlite({
+      dataDir: pgliteDataDir(),
       parsers: {
         [OID_INT8]: Number,
         [OID_DATE]: identity,
@@ -161,10 +200,22 @@ async function createPgliteSql(): Promise<Sql> {
   globalRef.__pgliteMigrateChain__ = pass;
   await pass;
 
+  const transaction = async <T>(fn: (sql: Sql) => Promise<T>): Promise<T> =>
+    pg.transaction(async (tx) => {
+      const txSql = toSql(
+        async <R>(text: string, params: unknown[]) => {
+          const result = await tx.query<R>(text, params);
+          return result.rows;
+        },
+        async (nested) => nested(txSql),
+      );
+      return fn(txSql);
+    });
+
   return toSql(async <T>(text: string, params: unknown[]) => {
     const result = await pg.query<T>(text, params);
     return result.rows;
-  });
+  }, transaction);
 }
 
 let sqlPromise: Promise<Sql> | null = null;
@@ -212,9 +263,10 @@ export async function getPglite(): Promise<import("@electric-sql/pglite").PGlite
 /**
  * Finish DB bootstrap before the server handles traffic.
  *
- * - **PGLite** (preview / no `DATABASE_URL`): open the in-memory DB and apply
- *   `migrations/*.sql`. Idempotent — concurrent callers share one promise.
- * - **Neon**: no-op (pool is created lazily on first query).
+ * - **PGLite** (no `DATABASE_URL`): open the on-disk DB under `data/pglite` (or
+ *   `PGLITE_DATA_DIR`) and apply `migrations/*.sql`.
+ * - **Postgres**: no-op here (pool is created lazily on first query). Use
+ *   `DATABASE_URL` for unattended paper trading.
  *
  * Vite `configureServer` awaits this at dev startup; production imports of this
  * module kick it off immediately (see bottom of file).
@@ -229,7 +281,11 @@ export function ensureDbReady(): Promise<void> {
 const globalBoot = globalThis as typeof globalThis & {
   __pgBootstrapPromise__?: Promise<void>;
 };
-if (typeof window === "undefined" && dbSource === "pglite") {
+if (
+  typeof window === "undefined" &&
+  dbSource === "pglite" &&
+  process.env.SHORTLINE_SKIP_DB_BOOT !== "1"
+) {
   globalBoot.__pgBootstrapPromise__ ??= ensureDbReady().catch((err) => {
     globalBoot.__pgBootstrapPromise__ = undefined;
     console.error("[db] PGLite bootstrap failed:", err);

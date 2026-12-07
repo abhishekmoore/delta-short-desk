@@ -53,6 +53,13 @@ export type Quote = {
   description: string;
   tags: string[];
   spreadBps: number;
+  notionalType: string;
+  maxExchangeLeverage: number;
+  positionSizeLimit: number | null;
+  minOrderSize: number;
+  tradable: boolean;
+  tradableReason: string | null;
+  feeBps: number;
 };
 
 export type Exclusion = { symbol: string; reason: string };
@@ -73,6 +80,10 @@ export type DeskConfig = {
   maxSpreadBps: number;
   maxDataAgeMs: number;
   feeBps: number;
+  /** Conservative cash debit per side, in basis points. Not a measured impact model. */
+  slippageBps: number;
+  maxPortfolioRiskFrac: number;
+  cycleIntervalMs: number;
   minScannerScore: number;
   minAuditScore: number;
 };
@@ -92,6 +103,9 @@ export const DEFAULT_CONFIG: DeskConfig = {
   maxSpreadBps: 45,
   maxDataAgeMs: 180_000,
   feeBps: 5,
+  slippageBps: 5,
+  maxPortfolioRiskFrac: 0.024,
+  cycleIntervalMs: 60_000,
   minScannerScore: 1,
   minAuditScore: 2.5,
 };
@@ -100,11 +114,21 @@ export function resolveConfig(
   env: Record<string, string | undefined>,
 ): DeskConfig {
   const base = env.DELTA_API_BASE?.trim();
+  const interval = Number(env.DESK_CYCLE_MS);
+  const slip = Number(env.SLIPPAGE_BPS);
+  const portfolio = Number(env.MAX_PORTFOLIO_RISK_FRAC);
   return {
     ...DEFAULT_CONFIG,
     apiBase: base && base.startsWith("https://") ? base : DEFAULT_CONFIG.apiBase,
     liveTradingEnabled: false,
     liveRequested: env.LIVE_TRADING_ENABLED === "true",
+    cycleIntervalMs:
+      Number.isFinite(interval) && interval >= 15_000 ? interval : DEFAULT_CONFIG.cycleIntervalMs,
+    slippageBps: Number.isFinite(slip) && slip >= 0 && slip <= 100 ? slip : DEFAULT_CONFIG.slippageBps,
+    maxPortfolioRiskFrac:
+      Number.isFinite(portfolio) && portfolio > 0 && portfolio <= 0.2
+        ? portfolio
+        : DEFAULT_CONFIG.maxPortfolioRiskFrac,
   };
 }
 
@@ -174,6 +198,7 @@ export type MemoryNote = {
     | "stopped_without_followthrough"
     | "squeeze_like"
     | "target_paid"
+    | "partial_close"
     | "rejected"
     | "selected"
     | "evaluated";
@@ -193,6 +218,9 @@ export type TokenProfile = {
   losses: number;
   failedFollowthroughs: number;
   squeezeLike: number;
+  partialCloses: number;
+  feesPaid: number;
+  slippagePaid: number;
   realizedPnl: number;
   notes: MemoryNote[];
 };
@@ -249,6 +277,12 @@ export type TradeProposal = {
   riskReward: number | null;
   contractValue: number | null;
   riskFrac: number | null;
+  feeBps: number | null;
+  slippageBps: number | null;
+  /** Exchange cap from initial margin. Risk must not lever past this. */
+  maxExchangeLeverage: number | null;
+  positionSizeLimit: number | null;
+  minOrderSize: number | null;
   reasons: string[];
   management: string[];
   analysedAt: string;
@@ -264,6 +298,19 @@ export type RiskDecision = {
   queue: boolean;
 };
 
+export type RuntimeSnapshot = {
+  recoveryOk: boolean;
+  entriesBlocked: boolean;
+  heartbeatAt: string | null;
+  lastManagementAt: string | null;
+  lastDiscoveryAt: string | null;
+  lastTickerAt: string | null;
+  lastCandleAt: string | null;
+  cycleStatus: string;
+  detail: string | null;
+  owner: string | null;
+};
+
 export type Account = {
   cash: number;
   realizedPnl: number;
@@ -277,8 +324,10 @@ export type PaperPosition = {
   id: string;
   symbol: string;
   side: "SHORT";
-  state: "OPEN" | "CLOSED";
+  state: "OPEN" | "UNVERIFIED" | "CLOSED";
   qty: number;
+  originalQty: number;
+  partialCloses: number;
   leverage: number;
   entryPrice: number;
   stopPrice: number;
@@ -293,6 +342,11 @@ export type PaperPosition = {
   exitReason: string | null;
   realizedPnl: number;
   fees: number;
+  entryFeesRemaining: number;
+  entrySlipRemaining: number;
+  slippagePaid: number;
+  slippageBps: number;
+  feeBps: number;
   mfeUsd: number;
   maeUsd: number;
   markPrice: number;
@@ -305,9 +359,12 @@ export type PaperPosition = {
 export type ManagementEvent = {
   positionId: string;
   symbol: string;
-  kind: "MARK" | "STOP" | "TP1" | "TP2" | "FLATTEN";
+  kind: "MARK" | "STOP" | "TP1" | "TP2" | "FLATTEN" | "UNVERIFIED";
   detail: string;
   pnl: number;
+  qty: number;
+  fee: number;
+  slippage: number;
 };
 
 export type QueuedProposal = {
@@ -357,6 +414,9 @@ export type DeskView = {
     excluded: number;
     warnings: string[];
     dataAgeMs: number | null;
+    entriesBlocked: boolean;
+    blockReason: string | null;
+    worker: RuntimeSnapshot;
   };
   account: {
     cash: number;

@@ -1,3 +1,4 @@
+import { allInCost, qtyForBudget } from "./costs.ts";
 import type {
   Account,
   DeskConfig,
@@ -7,7 +8,7 @@ import type {
 } from "./types.ts";
 
 export function openPositions(positions: PaperPosition[]): PaperPosition[] {
-  return positions.filter((p) => p.state === "OPEN");
+  return positions.filter((p) => p.state === "OPEN" || p.state === "UNVERIFIED");
 }
 
 export function marginUsed(positions: PaperPosition[]): number {
@@ -122,12 +123,19 @@ export function evaluateRisk(
 
   const cv = proposal.contractValue ?? 0;
   const entry = proposal.entry;
-  const stopDist = proposal.stop - entry;
+  const stop = proposal.stop;
+  const tradeFeeBps = proposal.feeBps ?? config.feeBps;
+  const slipBps = proposal.slippageBps ?? config.slippageBps;
+  const exchangeCap =
+    proposal.maxExchangeLeverage != null && proposal.maxExchangeLeverage > 0
+      ? proposal.maxExchangeLeverage
+      : config.maxLeverage;
+  const levCap = Math.min(config.maxLeverage, Math.max(1, Math.floor(exchangeCap)));
   let qty = proposal.qty;
-  let leverage = proposal.leverage ?? 1;
+  let leverage = 1;
   let reduced = false;
   const room = equity * config.maxMarginUtil - marginUsed(positions);
-  if (!(room > 0)) {
+  if (!(room > 0) || !(cv > 0) || !(entry > 0)) {
     return {
       outcome: "WAIT",
       reasons: ["Margin utilisation is already at the cap."],
@@ -138,12 +146,15 @@ export function evaluateRisk(
       queue: true,
     };
   }
-  const maxNotional = room * config.maxLeverage;
-  const maxQty = Math.floor(maxNotional / (cv * entry));
-  if (maxQty < 1) {
+  const limit = proposal.positionSizeLimit;
+  const maxNotional = room * levCap;
+  let maxQty = Math.floor(maxNotional / (cv * entry));
+  if (limit != null) maxQty = Math.min(maxQty, Math.floor(limit));
+  const minQty = proposal.qty != null ? 1 : 1;
+  if (maxQty < minQty) {
     return {
       outcome: "REJECT",
-      reasons: ["Remaining margin cannot fund one contract."],
+      reasons: ["Remaining margin cannot fund one contract inside the exchange leverage cap."],
       approvedQty: null,
       approvedLeverage: null,
       approvedMargin: null,
@@ -156,24 +167,90 @@ export function evaluateRisk(
     reduced = true;
     reasons.push(`Size cut from ${proposal.qty} to ${qty} so margin stays inside the book cap.`);
   }
+  const tradeBudget = equity * config.maxRiskFrac;
+  const tradeQty = qtyForBudget({
+    entry,
+    stop,
+    contractValue: cv,
+    feeBps: tradeFeeBps,
+    slippageBps: slipBps,
+    budget: tradeBudget,
+  });
+  if (tradeQty < 1) {
+    return {
+      outcome: "REJECT",
+      reasons: ["One contract would risk more than the all-in loss cap, including fees and slippage."],
+      approvedQty: null,
+      approvedLeverage: null,
+      approvedMargin: null,
+      approvedPlannedLoss: null,
+      queue: false,
+    };
+  }
+  if (qty > tradeQty) {
+    qty = tradeQty;
+    reduced = true;
+    reasons.push(`Contracts reduced to ${qty} so all-in loss stays inside the trade cap.`);
+  }
+  const openRisk = openPositions(positions).reduce((sum, p) => sum + Math.max(0, p.plannedLoss), 0);
+  const portfolioRoom = equity * config.maxPortfolioRiskFrac - openRisk;
+  if (!(portfolioRoom > 0)) {
+    return {
+      outcome: "WAIT",
+      reasons: [`Open planned loss already uses the portfolio ceiling (${(config.maxPortfolioRiskFrac * 100).toFixed(2)}%).`],
+      approvedQty: null,
+      approvedLeverage: null,
+      approvedMargin: null,
+      approvedPlannedLoss: null,
+      queue: true,
+    };
+  }
+  const portfolioQty = qtyForBudget({
+    entry,
+    stop,
+    contractValue: cv,
+    feeBps: tradeFeeBps,
+    slippageBps: slipBps,
+    budget: portfolioRoom,
+  });
+  if (portfolioQty < 1) {
+    return {
+      outcome: "WAIT",
+      reasons: ["Adding one contract would push aggregate planned loss through the portfolio ceiling."],
+      approvedQty: null,
+      approvedLeverage: null,
+      approvedMargin: null,
+      approvedPlannedLoss: null,
+      queue: true,
+    };
+  }
+  if (qty > portfolioQty) {
+    qty = portfolioQty;
+    reduced = true;
+    reasons.push(`Size cut to ${qty} so combined open planned loss stays inside the portfolio ceiling.`);
+  }
+  const minOrder = proposal.minOrderSize ?? 1;
+  if (qty < minOrder) {
+    return {
+      outcome: "REJECT",
+      reasons: [`Size ${qty} is below the contract minimum of ${minOrder}.`],
+      approvedQty: null,
+      approvedLeverage: null,
+      approvedMargin: null,
+      approvedPlannedLoss: null,
+      queue: false,
+    };
+  }
   let notional = qty * cv * entry;
   leverage = 1;
-  while (notional / leverage > room && leverage < config.maxLeverage) leverage += 1;
+  while (notional / leverage > room && leverage < levCap) leverage += 1;
   if (notional / leverage > room) {
-    qty = Math.max(1, Math.floor((room * config.maxLeverage) / (cv * entry)));
-    notional = qty * cv * entry;
-    leverage = config.maxLeverage;
-    reduced = true;
-    reasons.push("Leverage cap forced a smaller contract count.");
-  }
-  const planned = stopDist * qty * cv;
-  const maxLoss = equity * config.maxRiskFrac;
-  if (planned > maxLoss) {
-    const capped = Math.floor(maxLoss / (stopDist * cv));
-    if (capped < 1) {
+    qty = Math.max(0, Math.floor((room * levCap) / (cv * entry)));
+    if (limit != null) qty = Math.min(qty, Math.floor(limit));
+    if (qty < 1) {
       return {
         outcome: "REJECT",
-        reasons: ["One contract would risk more than the dynamic loss cap."],
+        reasons: ["Leverage cap cannot fund one contract."],
         approvedQty: null,
         approvedLeverage: null,
         approvedMargin: null,
@@ -181,17 +258,35 @@ export function evaluateRisk(
         queue: false,
       };
     }
-    qty = capped;
     notional = qty * cv * entry;
+    leverage = levCap;
     reduced = true;
-    reasons.push(`Contracts reduced to ${qty} to respect the loss cap.`);
+    reasons.push("Leverage cap forced a smaller contract count.");
+  }
+  const cost = allInCost({
+    entry,
+    stop,
+    qty,
+    contractValue: cv,
+    feeBps: tradeFeeBps,
+    slippageBps: slipBps,
+  });
+  if (cost.plannedLoss > tradeBudget + 1e-6 || openRisk + cost.plannedLoss > equity * config.maxPortfolioRiskFrac + 1e-6) {
+    return {
+      outcome: "REJECT",
+      reasons: ["All-in planned loss does not fit the trade or portfolio ceiling."],
+      approvedQty: null,
+      approvedLeverage: null,
+      approvedMargin: null,
+      approvedPlannedLoss: null,
+      queue: false,
+    };
   }
   const margin = notional / leverage;
-  const plannedLoss = (proposal.stop - entry) * qty * cv;
   reasons.push(
     reduced
-      ? "Approved with a smaller size than Agent 6 first asked for."
-      : "Approved at the proposed size. Paper fill only.",
+      ? `Approved with a smaller size. All-in planned loss ${cost.plannedLoss.toFixed(2)} includes fees and slippage.`
+      : `Approved at the proposed size. All-in planned loss ${cost.plannedLoss.toFixed(2)}. Paper fill only.`,
   );
   return {
     outcome: reduced ? "APPROVE_WITH_REDUCED_SIZE" : "APPROVE",
@@ -199,7 +294,7 @@ export function evaluateRisk(
     approvedQty: qty,
     approvedLeverage: leverage,
     approvedMargin: margin,
-    approvedPlannedLoss: plannedLoss,
+    approvedPlannedLoss: cost.plannedLoss,
     queue: false,
   };
 }

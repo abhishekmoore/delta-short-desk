@@ -6,6 +6,7 @@ import {
   rememberClose,
   rememberEvaluation,
   rememberOpen,
+  rememberPartial,
   rememberRejection,
   rememberSelection,
 } from "./agents/memory.ts";
@@ -56,13 +57,15 @@ export type CycleResult = {
   warnings: string[];
   error: string | null;
   openedId: string | null;
+  entriesBlocked: boolean;
+  discoveryRan: boolean;
 };
 
 function quoteMap(quotes: Quote[]): Map<string, Quote> {
   return new Map(quotes.map((q) => [q.symbol, q]));
 }
 
-async function runDiscovery(input: {
+export async function runDiscovery(input: {
   quotes: Quote[];
   profiles: Map<string, TokenProfile>;
   config: DeskConfig;
@@ -98,25 +101,11 @@ async function runDiscovery(input: {
   }
   for (const candidate of scanner.candidates) {
     if (!rotation.weakening.some((w) => w.symbol === candidate.symbol)) {
-      rememberEvaluation(
-        input.profiles,
-        candidate.symbol,
-        at,
-        candidate.change24h,
-        candidate.spreadBps,
-      );
+      rememberEvaluation(input.profiles, candidate.symbol, at, candidate.change24h, candidate.spreadBps);
     }
   }
   const selection = await graph.step("agent4-auditor", 2_000, () =>
-    auditCandidates(
-      scanner,
-      sentiment,
-      rotation,
-      input.profiles,
-      bySymbol,
-      input.config.minAuditScore,
-      input.now,
-    ),
+    auditCandidates(scanner, sentiment, rotation, input.profiles, bySymbol, input.config.minAuditScore, input.now),
   );
   for (const card of selection.cards) {
     if (!card.passed) {
@@ -165,6 +154,13 @@ async function runDiscovery(input: {
             description: "",
             tags: [],
             spreadBps: 0,
+            notionalType: "unknown",
+            maxExchangeLeverage: 1,
+            positionSizeLimit: null,
+            minOrderSize: 1,
+            tradable: false,
+            tradableReason: "missing quote",
+            feeBps: 0,
           },
           { m15: [], h1: [], h4: [] },
           input.now,
@@ -195,9 +191,7 @@ async function runDiscovery(input: {
     );
   }
   if (selection.decision === "SELECT" && proposal.action !== "ENTER_SHORT") {
-    disagreements.push(
-      `Agent 4 selected ${selection.symbol}, but Agent 6 will not enter (${proposal.action}).`,
-    );
+    disagreements.push(`Agent 4 selected ${selection.symbol}, but Agent 6 will not enter (${proposal.action}).`);
   }
   if (sentiment.sentiment === "BULLISH" && proposal.action === "ENTER_SHORT") {
     disagreements.push(
@@ -205,16 +199,7 @@ async function runDiscovery(input: {
     );
   }
 
-  return {
-    sentiment,
-    rotation,
-    scanner,
-    selection,
-    technical,
-    proposal,
-    disagreements,
-    traces: graph.traces,
-  };
+  return { sentiment, rotation, scanner, selection, technical, proposal, disagreements, traces: graph.traces };
 }
 
 function queueFrom(proposal: TradeProposal, now: number, reason: string, n: number): QueuedProposal | null {
@@ -243,75 +228,107 @@ function queueFrom(proposal: TradeProposal, now: number, reason: string, n: numb
   };
 }
 
+/** Drop every stale or expired queued name. A bad head does not freeze the rest. */
+export function dropStaleQueue(
+  queue: QueuedProposal[],
+  quotes: Map<string, Quote>,
+  now: number,
+): QueuedProposal[] {
+  return queue.map((item) => {
+    if (item.status !== "QUEUED") return item;
+    if (Date.parse(item.expiresAt) < now) return { ...item, status: "EXPIRED" as const };
+    const quote = quotes.get(item.symbol);
+    const stale = !quote || !(quote.mark > 0) || quote.mark >= item.stop || quote.mark <= item.tp1;
+    if (!stale) return item;
+    return { ...item, status: "DROPPED" as const, reason: "Stale versus the fresh mark." };
+  });
+}
+
 /**
- * One desk cycle.
- * Workflow A (management) and workflow B (discovery) both run every time,
- * including while a short is already open. Fills happen only after the join,
- * and only if the risk engine approves.
+ * A queued symbol is eligible only when this cycle's proposal is a fresh
+ * ENTER_SHORT for that same symbol. Stored queue prices are not replayed.
+ * The match can be any queued row, not only the first.
  */
+export function queuedReconfirm(queue: QueuedProposal[], proposal: TradeProposal): QueuedProposal | null {
+  return (
+    queue.find(
+      (item) => item.status === "QUEUED" && proposal.action === "ENTER_SHORT" && proposal.symbol === item.symbol,
+    ) ?? null
+  );
+}
+
 export async function orchestrate(input: {
   quotes: Quote[];
+  managementQuotes?: Map<string, Quote>;
   book: Book;
   config: DeskConfig;
   now: number;
   loadCandles: CandleLoader;
+  allowDiscovery?: boolean;
+  blockEntries?: boolean;
+  blockReason?: string;
+  onManaged?: (book: Book) => Promise<void>;
+  discoveryRunner?: typeof runDiscovery;
 }): Promise<CycleResult> {
   const profiles = profilesFrom(input.book.profiles);
   const warnings: string[] = [];
+  const allowDiscovery = input.allowDiscovery !== false;
   if (input.config.liveRequested) {
     warnings.push("LIVE_TRADING_ENABLED was requested and ignored. No exchange order path exists.");
   }
   const manageGraph = new DeskGraph(input.book, "management");
   let openedId: string | null = null;
-  let management: {
-    positions: PaperPosition[];
-    account: Account;
-    events: ManagementEvent[];
-    warnings: string[];
-  };
+  const managementQuotes = input.managementQuotes ?? quoteMap(input.quotes);
+  let managedBook: Book | null = null;
+  let managementEvents: ManagementEvent[] = [];
   try {
-    const pendingManage = manageGraph.step("agent6-manage-open-shorts", 2_000, () =>
-      managePositions(
-        input.book.positions,
-        input.book.account,
-        quoteMap(input.quotes),
-        input.now,
-        input.config.feeBps,
-      ),
+    const discover = input.discoveryRunner ?? runDiscovery;
+    const discoveryPromise = allowDiscovery
+      ? Promise.resolve().then(() =>
+          discover({
+            quotes: input.quotes,
+            profiles,
+            config: input.config,
+            account: input.book.account,
+            equity: equityOf(input.book.account, input.book.positions),
+            now: input.now,
+            loadCandles: input.loadCandles,
+          }),
+        )
+      : Promise.resolve(null);
+    const management = await manageGraph.step("agent6-manage-open-shorts", 2_000, () =>
+      managePositions(input.book.positions, input.book.account, managementQuotes, input.now),
     );
-    const equityBefore = equityOf(input.book.account, input.book.positions);
-    const pendingDiscover = runDiscovery({
-      quotes: input.quotes,
-      profiles,
-      config: input.config,
-      account: input.book.account,
-      equity: equityBefore,
-      now: input.now,
-      loadCandles: input.loadCandles,
-    });
-    const [managedResult, discoveryResult] = await Promise.allSettled([pendingManage, pendingDiscover]);
-    if (managedResult.status === "rejected") {
-      throw managedResult.reason;
-    }
-    management = managedResult.value;
     warnings.push(...management.warnings);
-    if (discoveryResult.status === "rejected") {
-      const message =
-        discoveryResult.reason instanceof Error ? discoveryResult.reason.message : "discovery failed";
-      warnings.push(message);
-      for (const event of management.events) {
-        if (event.kind === "STOP" || event.kind === "TP1" || event.kind === "TP2") {
-          const closed = management.positions.find((p) => p.id === event.positionId && p.state === "CLOSED");
-          if (closed) rememberClose(profiles, closed, new Date(input.now).toISOString());
-        }
+    const at = new Date(input.now).toISOString();
+    for (const event of management.events) {
+      if (event.kind === "TP1") {
+        const stillOpen = management.positions.find((p) => p.id === event.positionId && p.state !== "CLOSED");
+        const closed = management.positions.find((p) => p.id === event.positionId && p.state === "CLOSED");
+        if (stillOpen) rememberPartial(profiles, stillOpen, at, event.qty, event.pnl, event.fee, event.slippage);
+        if (closed) rememberClose(profiles, closed, at);
+      } else if (event.kind === "STOP" || event.kind === "TP2") {
+        const closed = management.positions.find((p) => p.id === event.positionId && p.state === "CLOSED");
+        if (closed) rememberClose(profiles, closed, at);
       }
+    }
+    let account = management.account;
+    let positions = management.positions;
+    const equity = equityOf(account, positions);
+    if (equity > account.peakEquity) account = { ...account, peakEquity: equity };
+    const managedBookNext: Book = {
+      account,
+      positions,
+      queue: input.book.queue,
+      profiles: listProfiles(profiles),
+    };
+    managedBook = managedBookNext;
+    managementEvents = management.events;
+    if (input.onManaged) await input.onManaged(managedBookNext);
+
+    if (!allowDiscovery) {
       return {
-        book: {
-          account: management.account,
-          positions: management.positions,
-          queue: input.book.queue,
-          profiles: listProfiles(profiles),
-        },
+        book: managedBookNext,
         sentiment: null,
         rotation: null,
         scanner: null,
@@ -319,8 +336,8 @@ export async function orchestrate(input: {
         technical: null,
         proposal: null,
         risk: {
-          outcome: "HALT_TRADING",
-          reasons: [`Discovery failed. Open shorts were still marked. ${message}`],
+          outcome: "WAIT",
+          reasons: ["Startup management pass. New entries stay off until this pass has been saved."],
           approvedQty: null,
           approvedLeverage: null,
           approvedMargin: null,
@@ -329,56 +346,102 @@ export async function orchestrate(input: {
         },
         events: management.events,
         disagreements: [],
-        traces: [...manageGraph.traces, ...[]],
+        traces: manageGraph.traces,
+        warnings,
+        error: null,
+        openedId: null,
+        entriesBlocked: true,
+        discoveryRan: false,
+      };
+    }
+
+    let discovery: Awaited<ReturnType<typeof runDiscovery>> | null = null;
+    try {
+      discovery = await discoveryPromise;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "discovery failed";
+      warnings.push(message);
+      return {
+        book: managedBookNext,
+        sentiment: null,
+        rotation: null,
+        scanner: null,
+        selection: null,
+        technical: null,
+        proposal: null,
+        risk: {
+          outcome: "WAIT",
+          reasons: [`Discovery failed. Open shorts were still managed. New entries are blocked. ${message}`],
+          approvedQty: null,
+          approvedLeverage: null,
+          approvedMargin: null,
+          approvedPlannedLoss: null,
+          queue: false,
+        },
+        events: management.events,
+        disagreements: [],
+        traces: manageGraph.traces,
         warnings,
         error: message,
         openedId: null,
+        entriesBlocked: true,
+        discoveryRan: false,
       };
     }
-    const discovery = discoveryResult.value;
-
-    for (const event of management.events) {
-      if (event.kind === "STOP" || event.kind === "TP1" || event.kind === "TP2") {
-        const closed = management.positions.find((p) => p.id === event.positionId && p.state === "CLOSED");
-        if (closed) rememberClose(profiles, closed, new Date(input.now).toISOString());
-      }
+    if (!discovery) {
+      return {
+        book: managedBookNext,
+        sentiment: null,
+        rotation: null,
+        scanner: null,
+        selection: null,
+        technical: null,
+        proposal: null,
+        risk: null,
+        events: management.events,
+        disagreements: [],
+        traces: manageGraph.traces,
+        warnings,
+        error: "Discovery returned nothing.",
+        openedId: null,
+        entriesBlocked: true,
+        discoveryRan: false,
+      };
     }
 
-    let account = management.account;
-    let positions = management.positions;
-    let queue = input.book.queue.map((item) =>
-      item.status === "QUEUED" && Date.parse(item.expiresAt) < input.now
-        ? { ...item, status: "EXPIRED" as const }
-        : item,
-    );
     const bySymbol = quoteMap(input.quotes);
+    const queueQuotes = new Map(managementQuotes);
+    for (const [symbol, quote] of bySymbol) queueQuotes.set(symbol, quote);
+    let queue = dropStaleQueue(input.book.queue, queueQuotes, input.now);
     let risk: RiskDecision | null = null;
     const disagreements = [...discovery.disagreements];
+    const blockEntries = input.blockEntries === true;
 
-    const queued = queue.find((item) => item.status === "QUEUED");
-    if (queued) {
-      const quote = bySymbol.get(queued.symbol);
-      const stale = !quote || quote.mark >= queued.stop || quote.mark <= queued.tp1;
-      if (stale) {
-        queue = queue.map((item) =>
-          item.id === queued.id
-            ? { ...item, status: "DROPPED" as const, reason: "Stale versus the fresh mark." }
-            : item,
-        );
-      } else if (
-        discovery.proposal.action === "ENTER_SHORT" &&
-        discovery.proposal.symbol === queued.symbol &&
+    if (blockEntries) {
+      risk = {
+        outcome: "WAIT",
+        reasons: [input.blockReason ?? "New entries are blocked."],
+        approvedQty: null,
+        approvedLeverage: null,
+        approvedMargin: null,
+        approvedPlannedLoss: null,
+        queue: false,
+      };
+    } else {
+      const queuedMatch = queuedReconfirm(queue, discovery.proposal);
+      if (
+        queuedMatch &&
+        discovery.proposal.symbol &&
         openPositions(positions).length < input.config.maxPositions &&
         !account.halted
       ) {
-        const decision = evaluateRisk(
-          discovery.proposal,
-          account,
-          positions,
-          equityOf(account, positions),
-          input.config,
-        );
+        const quote = bySymbol.get(queuedMatch.symbol);
+        const decision = quote
+          ? evaluateRisk(discovery.proposal, account, positions, equityOf(account, positions), input.config)
+          : null;
         if (
+          quote &&
+          decision &&
           (decision.outcome === "APPROVE" || decision.outcome === "APPROVE_WITH_REDUCED_SIZE") &&
           decision.approvedQty &&
           decision.approvedLeverage &&
@@ -397,86 +460,80 @@ export async function orchestrate(input: {
             plannedLoss: decision.approvedPlannedLoss ?? discovery.proposal.plannedLoss ?? 0,
             account,
             now: input.now,
-            feeBps: input.config.feeBps,
+            feeBps: discovery.proposal.feeBps ?? input.config.feeBps,
+            slippageBps: discovery.proposal.slippageBps ?? input.config.slippageBps,
           });
           account = opened.account;
           positions = [...positions, opened.position];
           openedId = opened.position.id;
-          rememberOpen(profiles, queued.symbol);
+          rememberOpen(profiles, queuedMatch.symbol);
           queue = queue.map((item) =>
-            item.id === queued.id ? { ...item, status: "CONSUMED" as const } : item,
+            item.id === queuedMatch.id ? { ...item, status: "CONSUMED" as const } : item,
           );
           risk = decision;
-          disagreements.push(`Queued ${queued.symbol} was reconfirmed and opened on paper.`);
+          disagreements.push(`Queued ${queuedMatch.symbol} was reconfirmed by this cycle and opened on paper.`);
         }
       }
-    }
 
-    const freshRisk =
-      risk == null
-        ? evaluateRisk(
-            discovery.proposal,
-            account,
-            positions,
-            equityOf(account, positions),
-            input.config,
-          )
-        : null;
-    if (freshRisk) risk = freshRisk;
-    if (risk?.outcome === "HALT_TRADING") {
-      account = {
-        ...account,
-        halted: true,
-        haltReason: risk.reasons[0] ?? "Risk engine halted new shorts.",
-      };
-    }
-    if (
-      openedId == null &&
-      risk &&
-      (risk.outcome === "APPROVE" || risk.outcome === "APPROVE_WITH_REDUCED_SIZE") &&
-      discovery.proposal.symbol &&
-      discovery.proposal.stop != null &&
-      discovery.proposal.tp1 != null &&
-      discovery.proposal.tp2 != null &&
-      risk.approvedQty &&
-      risk.approvedLeverage
-    ) {
-      const quote = bySymbol.get(discovery.proposal.symbol);
-      if (quote) {
-        const opened = openShort({
-          id: `pos-${input.now.toString(36)}-n`,
-          quote,
-          qty: risk.approvedQty,
-          leverage: risk.approvedLeverage,
-          stop: discovery.proposal.stop,
-          tp1: discovery.proposal.tp1,
-          tp2: discovery.proposal.tp2,
-          plannedLoss: risk.approvedPlannedLoss ?? discovery.proposal.plannedLoss ?? 0,
-          account,
-          now: input.now,
-          feeBps: input.config.feeBps,
-        });
-        account = opened.account;
-        positions = [...positions, opened.position];
-        openedId = opened.position.id;
-        rememberOpen(profiles, quote.symbol);
+      const freshRisk =
+        risk == null
+          ? evaluateRisk(discovery.proposal, account, positions, equityOf(account, positions), input.config)
+          : null;
+      if (freshRisk) risk = freshRisk;
+      if (risk?.outcome === "HALT_TRADING") {
+        account = {
+          ...account,
+          halted: true,
+          haltReason: risk.reasons[0] ?? "Risk engine halted new shorts.",
+        };
       }
-    } else if (risk?.queue && discovery.proposal.action === "ENTER_SHORT") {
-      const item = queueFrom(discovery.proposal, input.now, risk.reasons[0] ?? "Capacity.", queue.length);
-      if (item) queue = [...queue.filter((q) => q.status !== "QUEUED" || q.symbol !== item.symbol), item];
-      disagreements.push(`Risk engine queued ${discovery.proposal.symbol} instead of opening it.`);
-    } else if (
-      risk &&
-      discovery.proposal.action === "ENTER_SHORT" &&
-      (risk.outcome === "REJECT" || risk.outcome === "HALT_TRADING")
-    ) {
-      disagreements.push(
-        `Agent 6 proposed ${discovery.proposal.symbol}. Risk engine ${risk.outcome}.`,
-      );
+      if (
+        openedId == null &&
+        risk &&
+        (risk.outcome === "APPROVE" || risk.outcome === "APPROVE_WITH_REDUCED_SIZE") &&
+        discovery.proposal.symbol &&
+        discovery.proposal.stop != null &&
+        discovery.proposal.tp1 != null &&
+        discovery.proposal.tp2 != null &&
+        risk.approvedQty &&
+        risk.approvedLeverage
+      ) {
+        const quote = bySymbol.get(discovery.proposal.symbol);
+        if (quote && !openPositions(positions).some((p) => p.symbol === quote.symbol)) {
+          const opened = openShort({
+            id: `pos-${input.now.toString(36)}-n`,
+            quote,
+            qty: risk.approvedQty,
+            leverage: risk.approvedLeverage,
+            stop: discovery.proposal.stop,
+            tp1: discovery.proposal.tp1,
+            tp2: discovery.proposal.tp2,
+            plannedLoss: risk.approvedPlannedLoss ?? discovery.proposal.plannedLoss ?? 0,
+            account,
+            now: input.now,
+            feeBps: discovery.proposal.feeBps ?? input.config.feeBps,
+            slippageBps: discovery.proposal.slippageBps ?? input.config.slippageBps,
+          });
+          account = opened.account;
+          positions = [...positions, opened.position];
+          openedId = opened.position.id;
+          rememberOpen(profiles, quote.symbol);
+        }
+      } else if (risk?.queue && discovery.proposal.action === "ENTER_SHORT") {
+        const item = queueFrom(discovery.proposal, input.now, risk.reasons[0] ?? "Capacity.", queue.length);
+        if (item) queue = [...queue.filter((q) => q.status !== "QUEUED" || q.symbol !== item.symbol), item];
+        disagreements.push(`Risk engine queued ${discovery.proposal.symbol} instead of opening it.`);
+      } else if (
+        risk &&
+        discovery.proposal.action === "ENTER_SHORT" &&
+        (risk.outcome === "REJECT" || risk.outcome === "HALT_TRADING")
+      ) {
+        disagreements.push(`Agent 6 proposed ${discovery.proposal.symbol}. Risk engine ${risk.outcome}.`);
+      }
     }
 
-    const equity = equityOf(account, positions);
-    if (equity > account.peakEquity) account = { ...account, peakEquity: equity };
+    const markedEquity = equityOf(account, positions);
+    if (markedEquity > account.peakEquity) account = { ...account, peakEquity: markedEquity };
 
     return {
       book: { account, positions, queue, profiles: listProfiles(profiles) },
@@ -493,11 +550,13 @@ export async function orchestrate(input: {
       warnings,
       error: null,
       openedId,
+      entriesBlocked: blockEntries,
+      discoveryRan: true,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : "cycle failed";
     return {
-      book: {
+      book: managedBook ?? {
         account: input.book.account,
         positions: input.book.positions,
         queue: input.book.queue,
@@ -510,7 +569,7 @@ export async function orchestrate(input: {
       technical: null,
       proposal: null,
       risk: {
-        outcome: "HALT_TRADING",
+        outcome: "WAIT",
         reasons: [message],
         approvedQty: null,
         approvedLeverage: null,
@@ -518,12 +577,14 @@ export async function orchestrate(input: {
         approvedPlannedLoss: null,
         queue: false,
       },
-      events: [],
+      events: managementEvents,
       disagreements: [],
       traces: manageGraph.traces,
       warnings,
       error: message,
       openedId: null,
+      entriesBlocked: true,
+      discoveryRan: false,
     };
   }
 }

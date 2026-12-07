@@ -11,6 +11,15 @@ async function getJson(url: string): Promise<unknown> {
   return response.json();
 }
 
+export async function fetchProducts(apiBase: string): Promise<Record<string, unknown>[]> {
+  const url = `${apiBase.replace(/\/$/, "")}/v2/products?contract_types=perpetual_futures&states=live`;
+  const body = await withRetry(() => getJson(url), 2, "Delta products");
+  if (!body || typeof body !== "object" || !("result" in body) || !Array.isArray(body.result)) {
+    throw new Error("Delta products payload was not a result list.");
+  }
+  return body.result as Record<string, unknown>[];
+}
+
 export async function fetchTickers(apiBase: string): Promise<RawTicker[]> {
   const url = `${apiBase.replace(/\/$/, "")}/v2/tickers`;
   const body = await withRetry(() => getJson(url), 2, "Delta tickers");

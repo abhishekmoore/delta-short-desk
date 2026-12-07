@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { clearDeskHalt, runDeskCycle } from "@/lib/desk/server";
+import { clearDeskHalt, readDeskState, runDeskCycle } from "@/lib/desk/server";
 import type { DeskView, PaperPosition } from "@/lib/desk/types";
 
 function money(n: number): string {
@@ -28,35 +28,24 @@ function tone(n: number): string {
 export function DeskDashboard({ initial }: { initial: DeskView }) {
   const [view, setView] = useState(initial);
   const [pending, setPending] = useState(false);
-  const [auto, setAuto] = useState(true);
   const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
     let stop = false;
-    const cycle = async () => {
-      setPending(true);
+    const refresh = async () => {
       try {
-        const next = await runDeskCycle();
-        if (!stop) {
-          setView(next);
-          setLocalError(null);
-        }
+        const next = await readDeskState();
+        if (!stop) setView(next);
       } catch (error) {
-        if (!stop) setLocalError(error instanceof Error ? error.message : "Cycle failed");
-      } finally {
-        if (!stop) setPending(false);
+        if (!stop) setLocalError(error instanceof Error ? error.message : "Desk read failed");
       }
     };
-    if (initial.cold) void cycle();
-    if (!auto) return () => {
-      stop = true;
-    };
-    const id = window.setInterval(() => void cycle(), 60_000);
+    const id = window.setInterval(() => void refresh(), 15_000);
     return () => {
       stop = true;
       window.clearInterval(id);
     };
-  }, [auto, initial.cold]);
+  }, []);
 
   const sentiment = view.sentiment?.sentiment ?? "WAITING";
 
@@ -92,15 +81,11 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
                 .finally(() => setPending(false));
             }}
           >
-            {pending ? "Reading Delta…" : "Run cycle"}
+            {pending ? "Reading Delta…" : "Run one cycle"}
           </button>
-          <button
-            type="button"
-            className="min-h-11 rounded-full border border-line px-4 text-sm text-fg"
-            onClick={() => setAuto((v) => !v)}
-          >
-            {auto ? "Auto 60s" : "Auto off"}
-          </button>
+          <span className="rounded-full border border-line px-3 py-2 text-sm text-muted">
+            Worker {view.health.worker?.cycleStatus ?? "starting"}
+          </span>
         </div>
       </header>
 
@@ -346,6 +331,10 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
         <Panel title="System" hint={view.source}>
           <ul className="space-y-1 text-sm text-muted">
             <li>Live trading enabled: false{view.liveRequested ? " (a true flag was ignored)" : ""}</li>
+            <li>
+              Worker {view.health.worker?.cycleStatus ?? "—"}
+              {view.health.entriesBlocked ? " · new entries blocked" : ""}
+            </li>
             <li>Drawdown {(view.account.drawdownPct * 100).toFixed(1)}% · fees {money(view.account.feesPaid)}</li>
             <li>Data age {view.health.dataAgeMs == null ? "—" : `${Math.round(view.health.dataAgeMs / 1000)}s`}</li>
             <li>{view.generatedAt}</li>
@@ -435,7 +424,7 @@ function PositionRow({ position }: { position: PaperPosition }) {
     <tr className="border-t border-line">
       <td className="py-2 pr-3 font-mono">
         {position.symbol}
-        <span className="ml-2 text-xs text-muted">paper</span>
+        <span className="ml-2 text-xs text-muted">{position.state === "UNVERIFIED" ? "unverified" : "paper"}</span>
       </td>
       <td className="py-2 pr-3 font-mono">{px(position.entryPrice)}</td>
       <td className="py-2 pr-3 font-mono">{px(position.markPrice)}</td>

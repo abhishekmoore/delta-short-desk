@@ -1,3 +1,4 @@
+import { bpsOf } from "./costs.ts";
 import { equityOf } from "./risk.ts";
 import type { Account, ManagementEvent, PaperPosition, Quote } from "./types.ts";
 
@@ -12,8 +13,12 @@ export function freshAccount(equity: number): Account {
   };
 }
 
+export function isOpen(position: PaperPosition): boolean {
+  return position.state === "OPEN" || position.state === "UNVERIFIED";
+}
+
 export function markPosition(position: PaperPosition, mark: number): PaperPosition {
-  if (position.state !== "OPEN") return position;
+  if (!isOpen(position)) return position;
   const unrealized = (position.entryPrice - mark) * position.qty * position.contractValue;
   const favourable = Math.max(0, unrealized);
   const adverse = Math.max(0, -unrealized);
@@ -24,10 +29,6 @@ export function markPosition(position: PaperPosition, mark: number): PaperPositi
     mfeUsd: Math.max(position.mfeUsd, favourable),
     maeUsd: Math.max(position.maeUsd, adverse),
   };
-}
-
-function feeOn(notional: number, feeBps: number): number {
-  return notional * (feeBps / 10_000);
 }
 
 export function openShort(input: {
@@ -42,17 +43,22 @@ export function openShort(input: {
   account: Account;
   now: number;
   feeBps: number;
+  slippageBps?: number;
 }): { account: Account; position: PaperPosition } {
+  const slipBps = input.slippageBps ?? 0;
   const entry = input.quote.bid > 0 ? input.quote.bid : input.quote.mark;
   const notional = input.qty * input.quote.contractValue * entry;
   const margin = notional / input.leverage;
-  const fee = feeOn(notional, input.feeBps);
+  const entryFee = bpsOf(notional, input.feeBps);
+  const entrySlip = bpsOf(notional, slipBps);
   const position: PaperPosition = {
     id: input.id,
     symbol: input.quote.symbol,
     side: "SHORT",
     state: "OPEN",
     qty: input.qty,
+    originalQty: input.qty,
+    partialCloses: 0,
     leverage: input.leverage,
     entryPrice: entry,
     stopPrice: input.stop,
@@ -66,7 +72,12 @@ export function openShort(input: {
     exitPrice: null,
     exitReason: null,
     realizedPnl: 0,
-    fees: fee,
+    fees: entryFee,
+    entryFeesRemaining: entryFee,
+    entrySlipRemaining: entrySlip,
+    slippagePaid: entrySlip,
+    slippageBps: slipBps,
+    feeBps: input.feeBps,
     mfeUsd: 0,
     maeUsd: 0,
     markPrice: input.quote.mark,
@@ -77,8 +88,8 @@ export function openShort(input: {
   };
   const account: Account = {
     ...input.account,
-    cash: input.account.cash - margin - fee,
-    feesPaid: input.account.feesPaid + fee,
+    cash: input.account.cash - margin - entryFee - entrySlip,
+    feesPaid: input.account.feesPaid + entryFee,
   };
   return { account, position };
 }
@@ -90,15 +101,16 @@ function closeQty(
   exit: number,
   reason: string,
   now: number,
-  feeBps: number,
   full: boolean,
-): { position: PaperPosition; account: Account; pnl: number; fee: number } {
+): { position: PaperPosition; account: Account; pnl: number; fee: number; slippage: number } {
   const gross = (position.entryPrice - exit) * qty * position.contractValue;
   const notional = qty * position.contractValue * exit;
-  const fee = feeOn(notional, feeBps);
+  const fee = bpsOf(notional, position.feeBps);
+  const slip = bpsOf(notional, position.slippageBps);
   const released = position.margin * (qty / position.qty);
-  const entryFeeShare = position.fees * (qty / position.qty);
-  const realized = gross - entryFeeShare - fee;
+  const entryFeeShare = position.entryFeesRemaining * (qty / position.qty);
+  const entrySlipShare = position.entrySlipRemaining * (qty / position.qty);
+  const realized = gross - entryFeeShare - entrySlipShare - fee - slip;
   const nextQty = position.qty - qty;
   const closed = full || nextQty <= 0;
   const next: PaperPosition = {
@@ -106,7 +118,11 @@ function closeQty(
     qty: closed ? position.qty : nextQty,
     margin: closed ? 0 : position.margin - released,
     fees: position.fees + fee,
+    entryFeesRemaining: closed ? 0 : position.entryFeesRemaining - entryFeeShare,
+    entrySlipRemaining: closed ? 0 : position.entrySlipRemaining - entrySlipShare,
+    slippagePaid: position.slippagePaid + slip,
     realizedPnl: position.realizedPnl + realized,
+    partialCloses: position.partialCloses + (closed ? 0 : 1),
     state: closed ? "CLOSED" : "OPEN",
     closedAt: closed ? new Date(now).toISOString() : null,
     exitPrice: exit,
@@ -118,23 +134,40 @@ function closeQty(
   };
   const nextAccount: Account = {
     ...account,
-    cash: account.cash + released + gross - fee,
+    cash: account.cash + released + gross - fee - slip,
     realizedPnl: account.realizedPnl + realized,
     feesPaid: account.feesPaid + fee,
   };
-  return { position: next, account: nextAccount, pnl: realized, fee };
+  return { position: next, account: nextAccount, pnl: realized, fee, slippage: slip };
+}
+
+function unverified(position: PaperPosition, reason: string): { position: PaperPosition; event: ManagementEvent } {
+  const next: PaperPosition = { ...position, state: "UNVERIFIED" };
+  return {
+    position: next,
+    event: {
+      positionId: position.id,
+      symbol: position.symbol,
+      kind: "UNVERIFIED",
+      detail: reason,
+      pnl: position.unrealizedPnl,
+      qty: 0,
+      fee: 0,
+      slippage: 0,
+    },
+  };
 }
 
 /**
  * Workflow A. Marks every open short and fires protective stops / targets.
- * Missing quotes are left untouched — a bad tape must not invent an exit.
+ * A missing quote becomes UNVERIFIED. No price is invented and no stop is filled.
+ * A wide spread is still a usable quote: the cover is the ask, or the worse of stop and ask.
  */
 export function managePositions(
   positions: PaperPosition[],
   account: Account,
   quotes: Map<string, Quote>,
   now: number,
-  feeBps: number,
 ): { positions: PaperPosition[]; account: Account; events: ManagementEvent[]; warnings: string[] } {
   const events: ManagementEvent[] = [];
   const warnings: string[] = [];
@@ -142,30 +175,36 @@ export function managePositions(
   const next: PaperPosition[] = [];
 
   for (const position of positions) {
-    if (position.state !== "OPEN") {
+    if (!isOpen(position)) {
       next.push(position);
       continue;
     }
     const quote = quotes.get(position.symbol);
-    if (!quote) {
-      warnings.push(`No fresh quote for open short ${position.symbol}. Stop not evaluated.`);
-      next.push(position);
+    if (!quote || !(quote.mark > 0)) {
+      const reason = `No fresh quote for open short ${position.symbol}. Stop not evaluated.`;
+      warnings.push(reason);
+      const held = unverified(position, reason);
+      next.push(held.position);
+      events.push(held.event);
       continue;
     }
-    let live = markPosition(position, quote.mark);
+    let live = markPosition({ ...position, state: "OPEN" }, quote.mark);
     const cover = quote.ask > 0 ? quote.ask : quote.mark;
 
     if (cover >= live.stopPrice) {
       const exit = Math.max(live.stopPrice, cover);
-      const closed = closeQty(live, nextAccount, live.qty, exit, "stop", now, feeBps, true);
+      const closed = closeQty(live, nextAccount, live.qty, exit, "stop", now, true);
       nextAccount = closed.account;
       next.push(closed.position);
       events.push({
         positionId: live.id,
         symbol: live.symbol,
         kind: "STOP",
-        detail: `Paper stop covered ${live.qty} at ${exit}.`,
+        detail: `Paper stop covered ${live.qty} at ${exit}. Gap versus stop is included.`,
         pnl: closed.pnl,
+        qty: live.qty,
+        fee: closed.fee,
+        slippage: closed.slippage,
       });
       continue;
     }
@@ -174,7 +213,7 @@ export function managePositions(
       const partial = live.qty >= 2;
       const qty = partial ? Math.floor(live.qty / 2) : live.qty;
       const exit = Math.min(live.tp1, cover);
-      const closed = closeQty(live, nextAccount, qty, exit, "tp1", now, feeBps, !partial);
+      const closed = closeQty(live, nextAccount, qty, exit, "tp1", now, !partial);
       nextAccount = closed.account;
       live = closed.position;
       events.push({
@@ -183,6 +222,9 @@ export function managePositions(
         kind: "TP1",
         detail: partial ? `Covered ${qty} at first target. Stop moved to entry.` : `Covered the full short at the first target.`,
         pnl: closed.pnl,
+        qty,
+        fee: closed.fee,
+        slippage: closed.slippage,
       });
       if (live.state === "CLOSED") {
         next.push(live);
@@ -191,8 +233,9 @@ export function managePositions(
     }
 
     if (live.state === "OPEN" && cover <= live.tp2) {
+      const qty = live.qty;
       const exit = Math.min(live.tp2, cover);
-      const closed = closeQty(live, nextAccount, live.qty, exit, "tp2", now, feeBps, true);
+      const closed = closeQty(live, nextAccount, qty, exit, "tp2", now, true);
       nextAccount = closed.account;
       next.push(closed.position);
       events.push({
@@ -201,6 +244,9 @@ export function managePositions(
         kind: "TP2",
         detail: `Covered the remaining short at the second target.`,
         pnl: closed.pnl,
+        qty,
+        fee: closed.fee,
+        slippage: closed.slippage,
       });
       continue;
     }
@@ -212,6 +258,9 @@ export function managePositions(
       kind: "MARK",
       detail: `Mark ${quote.mark}. Unrealised ${live.unrealizedPnl.toFixed(2)}.`,
       pnl: live.unrealizedPnl,
+      qty: 0,
+      fee: 0,
+      slippage: 0,
     });
   }
 

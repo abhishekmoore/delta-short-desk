@@ -1,6 +1,7 @@
+import { assessHealth, emptyRuntime } from "./health.ts";
 import { equityOf, marginUsed, unrealizedOf } from "./risk.ts";
 import type { CycleResult } from "./orchestrate.ts";
-import type { AgentCard, DeskConfig, DeskView, Exclusion } from "./types.ts";
+import type { AgentCard, DeskConfig, DeskView, Exclusion, RuntimeSnapshot } from "./types.ts";
 
 const AGENT_NAMES: AgentCard[] = [
   { id: "1", name: "Sentiment", state: "IDLE", summary: "Waiting for a cycle." },
@@ -12,7 +13,14 @@ const AGENT_NAMES: AgentCard[] = [
   { id: "7", name: "Memory", state: "IDLE", summary: "No token history recorded yet." },
 ];
 
-export function coldView(config: DeskConfig): DeskView {
+export function coldView(config: DeskConfig, runtime: RuntimeSnapshot = emptyRuntime()): DeskView {
+  const check = assessHealth({
+    runtime,
+    now: Date.now(),
+    intervalMs: config.cycleIntervalMs,
+    openUnverified: 0,
+    persistenceOk: true,
+  });
   return {
     cold: true,
     generatedAt: new Date().toISOString(),
@@ -24,13 +32,16 @@ export function coldView(config: DeskConfig): DeskView {
       discovery: { ran: false, summary: "Discovery has not read Delta yet." },
     },
     health: {
-      ok: true,
+      ok: check.ok,
       halt: false,
       haltReason: null,
       universe: 0,
       excluded: 0,
-      warnings: ["Paper only. The desk has not placed a cycle yet."],
+      warnings: check.reasons.length > 0 ? check.reasons : ["Paper only. The desk has not placed a cycle yet."],
       dataAgeMs: null,
+      entriesBlocked: true,
+      blockReason: check.reasons[0] ?? "Waiting for the worker.",
+      worker: runtime,
     },
     account: {
       cash: config.startingEquity,
@@ -70,6 +81,7 @@ export function buildView(input: {
   excluded: Exclusion[];
   now: number;
   dataAgeMs: number | null;
+  runtime?: RuntimeSnapshot;
 }): DeskView {
   const { result, config } = input;
   const equity = equityOf(result.book.account, result.book.positions);
@@ -78,8 +90,17 @@ export function buildView(input: {
     result.book.account.peakEquity > 0
       ? Math.max(0, (result.book.account.peakEquity - equity) / result.book.account.peakEquity)
       : 0;
-  const open = result.book.positions.filter((p) => p.state === "OPEN");
+  const open = result.book.positions.filter((p) => p.state !== "CLOSED");
   const closed = result.book.positions.filter((p) => p.state === "CLOSED").slice(-12).reverse();
+  const runtime = input.runtime ?? emptyRuntime();
+  const unverified = open.filter((p) => p.state === "UNVERIFIED").length;
+  const healthCheck = assessHealth({
+    runtime,
+    now: input.now,
+    intervalMs: config.cycleIntervalMs,
+    openUnverified: unverified,
+    persistenceOk: true,
+  });
   const agents: AgentCard[] = [
     {
       id: "1",
@@ -154,22 +175,25 @@ export function buildView(input: {
               : "No open short. Management still ran.",
       },
       discovery: {
-        ran: result.error == null || result.sentiment != null,
+        ran: result.discoveryRan,
         summary: result.scanner
           ? `Scanned ${result.scanner.scanned}. Returned ${result.scanner.candidates.length}.`
-          : result.error
-            ? "Discovery failed. Management still applied."
-            : "Discovery ran.",
+          : result.discoveryRan
+            ? "Discovery ran."
+            : "Discovery did not run. Management still applied.",
       },
     },
     health: {
-      ok: result.error == null && !result.book.account.halted,
-      halt: result.book.account.halted || result.risk?.outcome === "HALT_TRADING",
+      ok: healthCheck.ok && !result.book.account.halted,
+      halt: result.book.account.halted,
       haltReason: result.book.account.haltReason,
       universe: input.universe,
       excluded: input.excluded.length,
-      warnings: result.warnings,
+      warnings: [...result.warnings, ...healthCheck.reasons],
       dataAgeMs: input.dataAgeMs,
+      entriesBlocked: result.entriesBlocked || result.book.account.halted,
+      blockReason: result.entriesBlocked ? (result.risk?.reasons[0] ?? result.error) : result.book.account.haltReason,
+      worker: runtime,
     },
     account: {
       cash: result.book.account.cash,

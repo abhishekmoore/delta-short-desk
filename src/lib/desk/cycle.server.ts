@@ -1,13 +1,14 @@
-import { fetchCandles, fetchTickers } from "./delta.ts";
+import { executeDeskCycle } from "./cycle.ts";
+import { fetchCandles, fetchProducts, fetchTickers } from "./delta.ts";
+import { emptyRuntime, assessHealth, isOperationalReason } from "./health.ts";
 import { freshAccount } from "./paper.ts";
-import { orchestrate, type Book } from "./orchestrate.ts";
-import { clearHaltFlag, loadBook, loadSnapshot, saveCycle } from "./store.ts";
-import { resolveConfig } from "./types.ts";
-import { selectUniverse } from "./universe.ts";
-import { buildView, coldView } from "./view.ts";
-import type { DeskView } from "./types.ts";
+import { indexSpecs } from "./specs.ts";
+import { clearHaltFlag, loadBook, loadRuntime, loadSnapshot, saveCycle } from "./store.ts";
+import { resolveConfig, type DeskView, type RuntimeSnapshot } from "./types.ts";
+import { coldView } from "./view.ts";
 
 let chain: Promise<unknown> = Promise.resolve();
+let specCache: { at: number; rows: Record<string, unknown>[] } | null = null;
 
 function locked<T>(fn: () => Promise<T>): Promise<T> {
   const run = chain.then(fn, fn);
@@ -19,115 +20,81 @@ function locked<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export function readDesk(): Promise<DeskView> {
-  return locked(() => readOrRun(false));
+  return readSnapshot();
 }
 
 export function runDesk(): Promise<DeskView> {
-  return locked(() => readOrRun(true));
+  return locked(() => execute(true));
+}
+
+export function runManagementPass(): Promise<DeskView> {
+  return locked(() => execute(false));
 }
 
 export function acknowledgeHalt(): Promise<DeskView> {
   return locked(async () => {
     await clearHaltFlag();
-    return readOrRun(true);
+    return execute(true);
   });
 }
 
-async function readOrRun(force: boolean): Promise<DeskView> {
+async function readSnapshot(): Promise<DeskView> {
   const config = resolveConfig(process.env);
-  if (!force) {
-    const cached = await loadSnapshot().catch(() => null);
-    if (cached) return cached;
-  }
-  try {
-    const raw = await fetchTickers(config.apiBase);
-    const now = Date.now();
-    const { eligible, excluded } = selectUniverse(raw, now, config);
-    const ages = eligible.map((q) => Math.max(0, now - q.timestampMs));
-    const dataAgeMs = ages.length ? Math.min(...ages) : null;
-    if (eligible.length < 8) {
-      const book = await loadBook(config.startingEquity).catch(
-        () =>
-          ({
-            account: freshAccount(config.startingEquity),
-            positions: [],
-            queue: [],
-            profiles: [],
-          }) satisfies Book,
-      );
-      const view = buildView({
-        result: {
-          book,
-          sentiment: null,
-          rotation: null,
-          scanner: null,
-          selection: null,
-          technical: null,
-          proposal: null,
-          risk: {
-            outcome: "HALT_TRADING",
-            reasons: [`Only ${eligible.length} perpetuals passed filters. New shorts are halted.`],
-            approvedQty: null,
-            approvedLeverage: null,
-            approvedMargin: null,
-            approvedPlannedLoss: null,
-            queue: false,
-          },
-          events: [],
-          disagreements: [],
-          traces: [],
-          warnings: [`Excluded ${excluded.length} contracts.`],
-          error: "Universe too thin to trade.",
-          openedId: null,
-        },
-        config,
-        universe: eligible.length,
-        excluded,
-        now,
-        dataAgeMs,
-      });
-      await saveCycle(book, view);
-      return view;
-    }
-    const book = await loadBook(config.startingEquity);
-    const result = await orchestrate({
-      quotes: eligible,
-      book,
-      config,
-      now,
-      loadCandles: (symbol, resolution) => fetchCandles(config.apiBase, symbol, resolution, now),
+  const runtime = await loadRuntime().catch(() => emptyRuntime());
+  const cached = await loadSnapshot().catch(() => null);
+  if (cached) {
+    const check = assessHealth({
+      runtime,
+      now: Date.now(),
+      intervalMs: config.cycleIntervalMs,
+      openUnverified: cached.positions.filter((position) => position.state === "UNVERIFIED").length,
+      persistenceOk: true,
     });
-    const view = buildView({
-      result,
-      config,
-      universe: eligible.length,
-      excluded,
-      now,
-      dataAgeMs,
-    });
-    await saveCycle(result.book, view);
-    return view;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Delta cycle failed.";
-    const previous = await loadSnapshot().catch(() => null);
-    if (previous) {
-      return {
-        ...previous,
-        error: message,
-        health: {
-          ...previous.health,
-          ok: false,
-          halt: true,
-          haltReason: message,
-          warnings: [`Market data unreliable. Existing book kept. ${message}`, ...previous.health.warnings],
-        },
-      };
-    }
-    const blank = coldView(config);
     return {
-      ...blank,
-      error: message,
-      health: { ...blank.health, ok: false, halt: true, haltReason: message, warnings: [message] },
+      ...cached,
+      health: {
+        ...cached.health,
+        ok: check.ok && !cached.health.halt,
+        warnings: [...cached.health.warnings.filter((warning) => !isOperationalReason(warning)), ...check.reasons],
+        worker: runtime,
+        entriesBlocked: runtime.entriesBlocked || cached.health.entriesBlocked,
+      },
     };
   }
+  return coldView(config, runtime);
+}
+
+async function execute(allowDiscovery: boolean): Promise<DeskView> {
+  const config = resolveConfig(process.env);
+  const runtime = await loadRuntime().catch(() => emptyRuntime());
+  return executeDeskCycle({
+    config,
+    now: Date.now(),
+    allowDiscovery,
+    runtime,
+    loadBook: () => loadBook(config.startingEquity),
+    save: (book, view, next) => saveCycle(book, view, next),
+    fetchTickers: () => fetchTickers(config.apiBase),
+    fetchSpecs: async () => {
+      const now = Date.now();
+      if (specCache && now - specCache.at < 10 * 60_000) return indexSpecs(specCache.rows, config.maxLeverage);
+      const rows = await fetchProducts(config.apiBase);
+      specCache = { at: now, rows };
+      return indexSpecs(rows, config.maxLeverage);
+    },
+    loadCandles: (symbol, resolution) => fetchCandles(config.apiBase, symbol, resolution, Date.now()),
+  });
+}
+
+export async function currentRuntime(): Promise<RuntimeSnapshot> {
+  return loadRuntime().catch(() => emptyRuntime());
+}
+
+export function emptyBook(equity: number) {
+  return {
+    account: freshAccount(equity),
+    positions: [],
+    queue: [],
+    profiles: [],
+  };
 }
