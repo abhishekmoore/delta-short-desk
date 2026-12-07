@@ -471,19 +471,22 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   const confirmStop = async (
     position: { productId: number; size: number; symbol: string },
   ): Promise<"covered" | "absent" | "unknown"> => {
+    const readable = (
+      book: { ok: true; truncated: boolean; orders: RestingOrder[] } | { ok: false; truncated: false; orders: [] },
+    ): book is { ok: true; truncated: false; orders: RestingOrder[] } => book.ok && !book.truncated;
     const first = await readBook();
-    if (first.ok && !first.truncated && first.orders.some((order) => stopCoversPosition(order, position))) return "covered";
-    if (first.truncated) return "unknown";
+    if (readable(first) && first.orders.some((order) => stopCoversPosition(order, position))) return "covered";
     const stopId = clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
     try {
       const parsed = parseOrder(await call({ method: "GET", path: `/v2/orders/client_order_id/${stopId}` }));
       if (parsed && stopCoversPosition(parsed, position)) return "covered";
     } catch {
-      if (!first.ok) return "unknown";
+      // A failed lookup does not prove the stop is absent.
     }
     const second = await readBook();
-    if (second.ok && !second.truncated && second.orders.some((order) => stopCoversPosition(order, position))) return "covered";
-    if (!second.ok || second.truncated) return "unknown";
+    if (readable(second) && second.orders.some((order) => stopCoversPosition(order, position))) return "covered";
+    // One unknown or truncated book read preserves uncertainty, even if the other list is empty.
+    if (!readable(first) || !readable(second)) return "unknown";
     return "absent";
   };
 

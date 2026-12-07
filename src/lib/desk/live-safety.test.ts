@@ -772,4 +772,33 @@ test("an unknown order book does not stop, close, or enter, and a valid stop sti
   assert.equal(covered.calls.some((call) => call.method === "POST"), false);
 });
 
+test("an unknown first order read stays unknown when the second read is an empty list", async () => {
+  let stops = 0;
+  let orderReads = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.body?.stop_order_type === "stop_loss_order") {
+      stops += 1;
+      return ok({ id: 8 });
+    }
+    if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET") return ok(null);
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      orderReads += 1;
+      if (orderReads === 1) return ok([]);
+      if (orderReads === 2) return ok([brokenOrder]);
+      return ok([]);
+    }
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent({ entriesAllowed: false, heldSymbol: "BTCUSD", heldStopUsd: 110 }));
+  assert.equal(orderReads, 3);
+  assert.equal(stops, 1);
+  assert.equal(report.status, "unprotected");
+  assert.equal(report.positionSize, -4);
+  assert.match(report.alert ?? "", /unknown/);
+  assert.match(report.alert ?? "", /[Hh]uman intervention/);
+  assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc"), false);
+  assert.equal(book.calls.filter((call) => call.body?.stop_order_type === "stop_loss_order").length, 1);
+});
+
 
