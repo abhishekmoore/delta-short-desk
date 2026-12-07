@@ -6,6 +6,7 @@ import {
   parseOrder,
   parsePosition,
   readMarginedBook,
+  readOrderBook,
   reconcile,
   stopCoversPosition,
   type ExchangePosition,
@@ -255,12 +256,11 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   }
   sawPositions = true;
 
-  let orderRows: unknown[] | null = null;
+  let orderBook: ReturnType<typeof readOrderBook> | null = null;
   try {
-    const listed = await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY });
-    orderRows = Array.isArray(listed) ? listed : null;
+    orderBook = readOrderBook(await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }));
   } catch {
-    orderRows = null;
+    orderBook = null;
   }
 
   let wallet: FuturesWallet | null = null;
@@ -302,14 +302,15 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   else if (loss.measured && loss.breached) {
     bookAlert = `DAILY LOSS: INR wallet total is down ${loss.lossInr.toFixed(2)} since arm (limit ${loss.limitInr.toFixed(2)}). No new entry.`;
   }
-  if (orderRows == null) {
+  if (orderBook == null || !orderBook.ok) {
     const open = positions.find((position) => position.size !== 0) ?? null;
+    const reason = orderBook && !orderBook.ok ? orderBook.reason : "Open orders could not be read.";
     return report({
       status: open ? "unprotected" : "blocked",
-      error: "Open orders could not be read. No new entry, stop, or close was sent.",
+      error: `${reason} No new entry, stop, or close was sent.`,
       alert: open
-        ? `UNPROTECTED: orders could not be read. Remaining size ${open.size}. CRITICAL: human intervention required. The next cycle will retry.`
-        : null,
+        ? `UNPROTECTED: order book is unknown. Remaining size ${open.size}. CRITICAL: human intervention required. No stop or close was sent. The next cycle will retry.`
+        : "CRITICAL: order book is unknown. No new entry was sent. Human intervention required.",
       walletAvailableInr: availableInr,
       marginMode,
       position: open,
@@ -318,7 +319,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       positionConfirmed: true,
     });
   }
-  if (orderRows.length >= 100) {
+  if (orderBook.truncated) {
     const open = positions.find((position) => position.size !== 0) ?? null;
     return report({
       status: open ? "unprotected" : "blocked",
@@ -329,7 +330,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       position: open,
     });
   }
-  const orders = orderRows.map(parseOrder).filter((row): row is RestingOrder => row != null);
+  const orders = orderBook.orders;
   const entryId = intent.symbol ? clientOrderId(intent.trialId, intent.symbol, intent.cycleBucket, "entry") : null;
   const state = reconcile({ positions, orders, entryClientId: entryId });
 
@@ -341,14 +342,9 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
 
   const readBook = async (): Promise<{ ok: true; truncated: boolean; orders: RestingOrder[] } | { ok: false; truncated: false; orders: [] }> => {
     try {
-      const listed = await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY });
-      if (!Array.isArray(listed)) return { ok: false, truncated: false, orders: [] };
-      if (listed.length >= 100) return { ok: true, truncated: true, orders: [] };
-      return {
-        ok: true,
-        truncated: false,
-        orders: listed.map(parseOrder).filter((row): row is RestingOrder => row != null),
-      };
+      const book = readOrderBook(await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }));
+      if (!book.ok) return { ok: false, truncated: false, orders: [] };
+      return { ok: true, truncated: book.truncated, orders: book.orders };
     } catch {
       return { ok: false, truncated: false, orders: [] };
     }
@@ -487,8 +483,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     }
     const second = await readBook();
     if (second.ok && !second.truncated && second.orders.some((order) => stopCoversPosition(order, position))) return "covered";
-    if (!first.ok && !second.ok) return "unknown";
-    if (second.truncated) return "unknown";
+    if (!second.ok || second.truncated) return "unknown";
     return "absent";
   };
 

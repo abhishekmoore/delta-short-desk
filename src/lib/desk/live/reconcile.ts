@@ -131,6 +131,77 @@ export function parseOrder(row: unknown): RestingOrder | null {
   };
 }
 
+const ORDER_UNKNOWN = "The order book was not treated as empty.";
+
+/**
+ * Open-order payload. An empty list is a real empty book. One unreadable row,
+ * a missing result, or a rejected read makes the whole book unknown. Rows are
+ * not dropped. Unknown is not "no orders".
+ */
+export function readOrderBook(body: unknown): { ok: true; orders: RestingOrder[]; truncated: boolean } | { ok: false; reason: string } {
+  const rows = listedOrderRows(body);
+  if (!rows.ok) return { ok: false, reason: `${rows.reason} ${ORDER_UNKNOWN}` };
+  if (rows.rows.length >= 100) {
+    for (const row of rows.rows) {
+      if (!strictOrder(row)) return { ok: false, reason: `An order row could not be parsed. ${ORDER_UNKNOWN}` };
+    }
+    return { ok: true, orders: [], truncated: true };
+  }
+  const orders: RestingOrder[] = [];
+  for (const row of rows.rows) {
+    const parsed = strictOrder(row);
+    if (!parsed) return { ok: false, reason: `An order row could not be parsed. ${ORDER_UNKNOWN}` };
+    orders.push(parsed);
+  }
+  return { ok: true, orders, truncated: false };
+}
+
+function listedOrderRows(body: unknown): { ok: true; rows: unknown[] } | { ok: false; reason: string } {
+  if (Array.isArray(body)) return { ok: true, rows: body };
+  if (!body || typeof body !== "object") return { ok: false, reason: "Order response was not a list." };
+  const record = body as Record<string, unknown>;
+  if (record.success === false) return { ok: false, reason: "Order read was rejected." };
+  if (!("result" in record)) return { ok: false, reason: "Order response has no result." };
+  if (!Array.isArray(record.result)) return { ok: false, reason: "Order result was not a list." };
+  return { ok: true, rows: record.result };
+}
+
+/** Every field required to tell a stop or a reduce-only close from a normal order. Missing means unknown, not a default. */
+function strictOrder(row: unknown): RestingOrder | null {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const item = row as Record<string, unknown>;
+  const productId = Number(item.product_id);
+  if (!Number.isFinite(productId)) return null;
+  const side = typeof item.side === "string" ? item.side.toLowerCase() : "";
+  if (side !== "buy" && side !== "sell") return null;
+  if (typeof item.state !== "string" || item.state.length === 0) return null;
+  if (!("size" in item)) return null;
+  const size = Number(item.size);
+  if (!Number.isFinite(size) || size < 0) return null;
+  if (!("reduce_only" in item)) return null;
+  const reduceRaw = item.reduce_only;
+  const reduceOnly = reduceRaw === true || reduceRaw === "true" ? true : reduceRaw === false || reduceRaw === "false" ? false : null;
+  if (reduceOnly == null) return null;
+  if (!("stop_order_type" in item)) return null;
+  const stopRaw = item.stop_order_type;
+  if (stopRaw != null && typeof stopRaw !== "string") return null;
+  const id = item.id == null ? null : Number(item.id);
+  if (item.id != null && !Number.isFinite(id)) return null;
+  const clientOrderId = item.client_order_id == null ? null : String(item.client_order_id);
+  const identified = (id != null && Number.isFinite(id)) || (clientOrderId != null && clientOrderId.length > 0);
+  if (!identified) return null;
+  return {
+    id: id != null && Number.isFinite(id) ? id : null,
+    clientOrderId: clientOrderId != null && clientOrderId.length > 0 ? clientOrderId : null,
+    productId,
+    stopOrderType: stopRaw == null || stopRaw === "" ? null : stopRaw,
+    reduceOnly,
+    side,
+    size,
+    state: item.state,
+  };
+}
+
 /** A stop counts only while Delta says it is pending (waiting) or open, and it covers the short. */
 export function stopCoversPosition(order: RestingOrder, position: { productId: number; size: number }): boolean {
   const live = order.state === "pending" || order.state === "open";

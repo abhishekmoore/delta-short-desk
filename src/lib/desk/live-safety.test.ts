@@ -6,7 +6,7 @@ import { assessTrial, TRIAL_MS, UNLOCK_VALUE } from "./live/gate.ts";
 import type { TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { DELTA_INDIA_INR_PER_USD } from "./live/fx.ts";
-import { readMarginedBook } from "./live/reconcile.ts";
+import { readMarginedBook, readOrderBook } from "./live/reconcile.ts";
 import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { liveLeverage, sizeIsolatedShort } from "./live/size.ts";
 import {
@@ -664,4 +664,112 @@ test("return to paper treats only an explicit position list as flat", () => {
     assert.equal(decision.ok, false);
   }
 });
+
+const brokenOrder = { id: 1, product_id: 27 };
+
+test("an order book is accepted only when every row is identifiable", () => {
+  const empty = readOrderBook([]);
+  assert.equal(empty.ok, true);
+  if (empty.ok) assert.deepEqual(empty.orders, []);
+  const wrappedEmpty = readOrderBook({ success: true, result: [] });
+  assert.equal(wrappedEmpty.ok, true);
+  if (wrappedEmpty.ok) assert.equal(wrappedEmpty.truncated, false);
+
+  const valid = readOrderBook({ success: true, result: [pendingStop(4)] });
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.orders.length, 1);
+    assert.equal(valid.orders[0]?.reduceOnly, true);
+    assert.equal(valid.orders[0]?.side, "buy");
+    assert.equal(valid.orders[0]?.stopOrderType, "stop_loss_order");
+    assert.equal(valid.orders[0]?.state, "pending");
+    assert.equal(valid.orders[0]?.size, 4);
+    assert.equal(valid.orders[0]?.productId, 27);
+  }
+
+  assert.equal(readOrderBook([brokenOrder]).ok, false);
+  assert.equal(readOrderBook([pendingStop(4), brokenOrder]).ok, false);
+  assert.equal(readOrderBook({ success: false, result: [] }).ok, false);
+  assert.equal(readOrderBook({ success: true }).ok, false);
+  assert.equal(readOrderBook({ success: true, result: { orders: [] } }).ok, false);
+});
+
+test("an unknown order book does not stop, close, or enter, and a valid stop still protects", async () => {
+  const naked = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") throw new Error("wallet down");
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([brokenOrder]);
+    return undefined;
+  });
+  const uncovered = await runLiveSession(naked.exchange, intent({ entriesAllowed: false, heldSymbol: "BTCUSD", heldStopUsd: 110 }));
+  assert.equal(uncovered.status, "unprotected");
+  assert.equal(uncovered.positionSize, -4);
+  assert.match(uncovered.alert ?? "", /UNPROTECTED/);
+  assert.match(uncovered.alert ?? "", /CRITICAL/);
+  assert.match(uncovered.alert ?? "", /[Hh]uman intervention/);
+  assert.equal(naked.calls.some((call) => call.method === "POST"), false);
+
+  let orderReads = 0;
+  const kill = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      orderReads += 1;
+      return ok(orderReads === 1 ? [] : [brokenOrder]);
+    }
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100" });
+    return undefined;
+  });
+  const held = await runLiveSession(kill.exchange, intent({ kill: true }));
+  assert.equal(held.status, "unprotected");
+  assert.match(held.alert ?? "", /CRITICAL/);
+  assert.match(held.alert ?? "", /[Hh]uman intervention/);
+  assert.equal(kill.calls.some((call) => call.method === "POST"), false);
+
+  const entry = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4), brokenOrder]);
+    return undefined;
+  });
+  const blocked = await runLiveSession(entry.exchange, intent());
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.positionConfirmed, true);
+  assert.equal(blocked.positionSize, 0);
+  assert.match(blocked.alert ?? "", /CRITICAL/);
+  assert.match(blocked.alert ?? "", /[Hh]uman intervention/);
+  assert.equal(entry.calls.some((call) => call.method === "POST"), false);
+
+  let stops = 0;
+  let reads = 0;
+  const once = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.body?.stop_order_type === "stop_loss_order") {
+      stops += 1;
+      return ok({ id: 8 });
+    }
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      reads += 1;
+      return ok(reads === 1 ? [] : [brokenOrder]);
+    }
+    if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET") return ok(null);
+    return undefined;
+  });
+  const ambiguous = await runLiveSession(once.exchange, intent({ entriesAllowed: false, heldSymbol: "BTCUSD", heldStopUsd: 110 }));
+  assert.equal(stops, 1);
+  assert.equal(ambiguous.status, "unprotected");
+  assert.match(ambiguous.alert ?? "", /[Hh]uman intervention/);
+  assert.equal(once.calls.some((call) => call.body?.time_in_force === "ioc"), false);
+
+  const covered = scripted((call) => {
+    if (call.path === "/v2/sub_accounts") throw new Error("margin down");
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    return undefined;
+  });
+  const kept = await runLiveSession(covered.exchange, intent({ entriesAllowed: true, riskApproved: true }));
+  assert.equal(kept.status, "protected");
+  assert.equal(kept.positionSize, -4);
+  assert.equal(kept.stopUsd != null, true);
+  assert.equal(covered.calls.some((call) => call.method === "POST"), false);
+});
+
 
