@@ -17,7 +17,7 @@
     "typecheck": "tsc --noEmit",
     "check:auth": "node scripts/check-auth-invariant.mjs",
     "test": "node --test \"scripts/**/*.test.mjs\" && cross-env SHORTLINE_SKIP_DB_BOOT=1 node --import ./scripts/register-alias.mjs --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/app-data/readiness-schedule.test.ts src/lib/auth/gate-identity.test.ts src/lib/auth/sign-in-gate.test.ts src/lib/preview-path-prefix.test.ts src/lib/desk/desk.test.ts src/lib/desk/integration.test.ts",
-    "desk:worker": "SHORTLINE_WORKER=1 node --import ./scripts/register-alias.mjs --experimental-strip-types src/lib/desk/worker-main.ts",
+    "desk:worker": "cross-env SHORTLINE_WORKER=1 node --import ./scripts/register-alias.mjs --experimental-strip-types src/lib/desk/worker-main.ts",
     "lint": "eslint .",
     "format": "prettier --write ."
   },
@@ -57,6 +57,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "cross-env": "^10.1.0",
+    "cross-spawn": "^7.0.6",
     "date-fns": "^4.0.0",
     "jose": "6.2.9",
     "kysely": "^0.28.5",

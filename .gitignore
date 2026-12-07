@@ -10,7 +10,14 @@ dist
 !.env.example
 /tmp
 *.log
-.grok
+# Private sandbox state (logs, status, runtime markers, other skills).
+# Tracked on purpose: .grok/app-env.json and .grok/skills/og/ — tests and
+# `npm run dev` read them. No secrets belong in either.
+.grok/*
+!.grok/app-env.json
+!.grok/skills/
+.grok/skills/*
+!.grok/skills/og/
 screenshots
 artifacts
 attachments
