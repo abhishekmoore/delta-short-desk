@@ -1,13 +1,21 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { AdminLogin } from "@/components/desk/admin-login";
 import { DeskDashboard } from "@/components/desk/dashboard";
-import { readDeskState } from "@/lib/desk/server";
+import { readDeskGate, readDeskState } from "@/lib/desk/server";
 
 export const Route = createFileRoute("/")({
-  loader: () => readDeskState(),
+  loader: async () => {
+    const gate = await readDeskGate();
+    if (gate.kind !== "desk") return gate;
+    const view = await readDeskState();
+    return { kind: "desk" as const, adminRequired: gate.adminRequired, view };
+  },
   component: Home,
 });
 
 function Home() {
-  const initial = Route.useLoaderData();
-  return <DeskDashboard initial={initial} />;
+  const data = Route.useLoaderData();
+  if (data.kind === "login") return <AdminLogin />;
+  if (data.kind === "unavailable") return <AdminLogin unavailable />;
+  return <DeskDashboard initial={data.view} adminRequired={data.adminRequired} />;
 }

@@ -37,6 +37,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { ensureDbReady, getPglite } from "../db";
 import { emailAndPasswordEnabled } from "./email-password";
+import { readAdminMode, privateAdminAuthOptions } from "./admin-policy";
 import { GATE_PROVIDER_ID, gateIdentitySessions } from "./gate-session.server";
 import { GROK_PROVIDERS } from "./providers";
 import { pgliteDialect } from "./pglite-dialect";
@@ -70,9 +71,20 @@ const env = (key: string): string | undefined => {
   return value ? value : undefined;
 };
 
+// Private admin is server env only. It does not read VITE_ flags and does not
+// use the preview broker. Unset admin env keeps the dev / broker path below.
+const adminMode = readAdminMode(process.env);
+const privateAdmin = adminMode.state === "on" ? adminMode.config : null;
+const adminAuth = privateAdmin ? privateAdminAuthOptions(privateAdmin) : null;
+// Any requested admin config, including a broken one, must not fall open onto
+// the preview broker, gate identity, or bearer tokens.
+const lockBroker = adminMode.state !== "off";
+
 // Explicit off-switch. The deployer sets `VITE_AUTH_ENABLED=true` when it
-// provisions auth; set it to "false" to force auth off everywhere (dev user).
-const authDisabled = env("VITE_AUTH_ENABLED") === "false";
+// provisions auth; set it to "false" to force broker auth off (dev user).
+// Private admin also forces the broker path off so preview credentials and
+// GROK_AUTH_ISSUER are not used for this desk.
+const authDisabled = env("VITE_AUTH_ENABLED") === "false" || lockBroker;
 
 // Broker federation creds: the deployer injects a per-app client when deployed;
 // otherwise fall back to the shared live-preview client, which the broker accepts
@@ -145,8 +157,7 @@ const database = databaseUrl
   ? new Pool({ connectionString: databaseUrl })
   : { dialect: pgliteDialect(() => getPglite()), type: "postgres" as const };
 
-/** Session token cookie name — also read by the live-preview popup completion page. */
-export const SESSION_TOKEN_COOKIE = "__Host-grok-auth.session_token";
+const adminEmail = privateAdmin?.email ?? "";
 
 // Built separately so the `betterAuth({...})` call stays easy to edit without
 // breaking brackets (models often trip on the conditional plugin spread).
@@ -173,16 +184,13 @@ const grokOAuthPlugin = authConfigured
   : null;
 
 export const auth = betterAuth({
-  baseURL,
-  // Deployed apps inject BETTER_AUTH_SECRET. Preview: process-stable secret on
-  // globalThis so HMR doesn't invalidate PGLite-backed sessions (see above).
-  secret: env("BETTER_AUTH_SECRET") ?? previewAuthSecret(),
+  baseURL: adminAuth?.baseURL ?? baseURL,
+  // Private admin requires BETTER_AUTH_SECRET. Otherwise deployed apps inject
+  // that secret, and preview keeps a process-stable secret on globalThis.
+  secret: adminAuth?.secret ?? env("BETTER_AUTH_SECRET") ?? previewAuthSecret(),
   database,
 
-  // CSRF / origin check for credentialed auth POSTs (email sign-up/sign-in, …).
-  // See `trustedOrigins` construction above — must cover live preview hosts AND
-  // local loopback variants, or clients get "Invalid origin".
-  trustedOrigins,
+  trustedOrigins: adminAuth?.trustedOrigins ?? trustedOrigins,
 
   // Encrypt broker-issued OAuth tokens at rest, and treat the broker's upstreams
   // as trusted first-party identities. The broker owns identity and X emails are
@@ -208,10 +216,34 @@ export const auth = betterAuth({
   // (incl. the client's `/get-session`) skip the DB — this shrinks the "loading"
   // window and reduces auth flicker. See the `auth` skill for the full
   // flicker-prevention guidance (gate on `isPending`; SSR the session).
-  session: { cookieCache: { enabled: true, maxAge: 300 } },
+  session: adminAuth?.session ?? { cookieCache: { enabled: true, maxAge: 300 } },
 
-  // Local email/password — toggled only via `./email-password` (not a plugin).
-  ...(emailAndPasswordEnabled ? { emailAndPassword: { enabled: true } } : {}),
+  // Local email/password. The flag file stays off. Private admin turns the
+  // built-in email/password API on with public sign-up disabled.
+  ...(adminAuth
+    ? { emailAndPassword: adminAuth.emailAndPassword, rateLimit: adminAuth.rateLimit }
+    : emailAndPasswordEnabled
+      ? { emailAndPassword: { enabled: true } }
+      : {}),
+
+  ...(adminAuth
+    ? {
+        databaseHooks: {
+          user: {
+            create: {
+              before: async (user) => {
+                if (String(user.email ?? "").toLowerCase() !== adminEmail) return false;
+              },
+            },
+            update: {
+              before: async (user) => {
+                if (user.email && String(user.email).toLowerCase() !== adminEmail) return false;
+              },
+            },
+          },
+        },
+      }
+    : {}),
 
   // `__Host-` prefixed cookies: the browser REFUSES any same-named cookie that
   // carries a `Domain` attribute, so a sibling `*.grok.me` app cannot "toss" a
@@ -222,35 +254,35 @@ export const auth = betterAuth({
   // `http://localhost`, so local dev still works.)
   advanced: {
     useSecureCookies: false,
-    defaultCookieAttributes: { secure: true, sameSite: "lax", path: "/" },
-    cookies: {
-      session_token: { name: SESSION_TOKEN_COOKIE },
-      session_data: { name: "__Host-grok-auth.session_data" },
-      account_data: { name: "__Host-grok-auth.account_data" },
-      dont_remember: { name: "__Host-grok-auth.dont_remember" },
-    },
+    defaultCookieAttributes: adminAuth?.advancedCookies ?? { secure: true, sameSite: "lax", path: "/" },
+    cookies: adminAuth
+      ? {
+          session_token: { name: adminAuth.cookieNames.sessionToken, attributes: adminAuth.advancedCookies },
+          session_data: { name: adminAuth.cookieNames.sessionData, attributes: adminAuth.advancedCookies },
+          account_data: { name: adminAuth.cookieNames.accountData, attributes: adminAuth.advancedCookies },
+          dont_remember: { name: adminAuth.cookieNames.dontRemember, attributes: adminAuth.advancedCookies },
+        }
+      : {
+          session_token: { name: "__Host-grok-auth.session_token" },
+          session_data: { name: "__Host-grok-auth.session_data" },
+          account_data: { name: "__Host-grok-auth.account_data" },
+          dont_remember: { name: "__Host-grok-auth.dont_remember" },
+        },
   },
 
   plugins: [
-    gateIdentitySessions(),
-
-    // One genericOAuth provider per upstream (when auth is on), all federating
-    // to the broker with the SAME client and differing only by the `idp` hint.
-    ...(grokOAuthPlugin ? [grokOAuthPlugin] : []),
-
-    // Accept `Authorization: Bearer <session-token>` as an alternative to the
-    // cookie. Needed for the LIVE PREVIEW: the app runs in an embedded iframe
-    // where cookies are partitioned, so after popup sign-in it authenticates with
-    // a bearer token instead (see `client.ts` / the `auth` skill). The hook only
-    // fires when an Authorization header is present, so the cookie path
-    // (deployed apps) is unaffected.
-    bearer(),
-
-    // Bridges Better Auth's Set-Cookie into TanStack Start responses. MUST be
-    // last so it runs after every other plugin's hooks.
+    // Gate identity and the broker are the sandbox/deployed Grok path.
+    // Private admin does not attach either, and does not accept bearer tokens.
+    ...(lockBroker ? [] : [gateIdentitySessions()]),
+    ...(lockBroker ? [] : grokOAuthPlugin ? [grokOAuthPlugin] : []),
+    ...(lockBroker ? [] : [bearer()]),
     tanstackStartCookies(),
   ],
 });
+
+/** Session token cookie name — also read by the live-preview popup completion page. */
+export const SESSION_TOKEN_COOKIE =
+  adminAuth?.cookieNames.sessionToken ?? "__Host-grok-auth.session_token";
 
 export function readSessionToken(): string | null {
   return getCookie(SESSION_TOKEN_COOKIE) ?? null;

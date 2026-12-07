@@ -36,7 +36,13 @@ Manual controls on the desk:
 - The page polls a saved snapshot. It does not schedule the bot.
 - **Run one cycle** asks the server for one full pass. It is optional.
 
-Health: `GET /api/health`. `ok: false` returns HTTP 503. `liveTradingEnabled` in that payload is always `false`.
+Health: `GET /api/health`. `ok: false` returns HTTP 503. `liveTradingEnabled` in that payload is always `false`. The payload does not include the worker owner, API keys, wallet balances, or the admin password.
+
+## Private administrator
+
+Leave the admin variables unset for local paper use. The desk stays open, `VITE_AUTH_ENABLED` stays `false`, and the shared Grok broker is not used.
+
+On a VPS, set `SHORTLINE_REQUIRE_ADMIN=true`, `SHORTLINE_ADMIN_EMAIL`, `SHORTLINE_ADMIN_PASSWORD` (or `SHORTLINE_ADMIN_PASSWORD_HASH` from `npm run admin:hash`), `BETTER_AUTH_SECRET` (at least 32 characters), and `BETTER_AUTH_URL` to the public `https://` origin. Put them only in the server environment. Do not prefix them with `VITE_`. `npm run admin:setup` creates the one account. Startup does the same and removes any other user. There is no public registration. The session cookie is HTTP-only, Secure, and SameSite=Lax, and it expires 12 hours after sign-in. Five failed sign-ins for that email, or forty across all emails, lock the login for 15 minutes. `GET /api/health` stays public and does not return secrets.
 
 ```bash
 npm test

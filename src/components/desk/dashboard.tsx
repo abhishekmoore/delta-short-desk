@@ -43,7 +43,13 @@ function tone(n: number): string {
   return "text-muted";
 }
 
-export function DeskDashboard({ initial }: { initial: DeskView }) {
+export function DeskDashboard({
+  initial,
+  adminRequired = false,
+}: {
+  initial: DeskView;
+  adminRequired?: boolean;
+}) {
   const [view, setView] = useState(initial);
   const [live, setLive] = useState<LivePanel | null>(null);
   const [confirm, setConfirm] = useState("");
@@ -62,7 +68,13 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
           setLive(panel);
         }
       } catch (error) {
-        if (!stop) setLocalError(error instanceof Error ? error.message : "Desk read failed");
+        if (!stop) {
+          if (error instanceof Error && error.message === "Unauthorized") {
+            window.location.assign("/login");
+            return;
+          }
+          setLocalError(error instanceof Error ? error.message : "Desk read failed");
+        }
       }
     };
     const id = window.setInterval(() => void refresh(), 15_000);
@@ -115,6 +127,24 @@ export function DeskDashboard({ initial }: { initial: DeskView }) {
           <span className="rounded-full border border-line px-3 py-2 text-sm text-muted">
             Worker {view.health.worker?.cycleStatus ?? "starting"}
           </span>
+          {adminRequired ? (
+            <button
+              type="button"
+              className="min-h-11 rounded-full border border-line px-4 text-sm text-muted"
+              onClick={() => {
+                void fetch("/api/auth/sign-out", {
+                  method: "POST",
+                  credentials: "include",
+                  headers: { "content-type": "application/json" },
+                  body: "{}",
+                }).finally(() => {
+                  window.location.assign("/login");
+                });
+              }}
+            >
+              Sign out
+            </button>
+          ) : null}
         </div>
       </header>
 

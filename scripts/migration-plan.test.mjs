@@ -56,16 +56,17 @@ test("non-.sql entries are dropped (readdir also yields the auth/ directory)", (
   assert.deepEqual(pendingMigrations(["auth", "README.md"], []), []);
 });
 
-test("the auth schema ships outside the globbed directory", () => {
+test("the auth schema is applied with the desk migrations", () => {
   const migrationsDir = join(projectRoot(), "migrations");
   assert.deepEqual(pendingMigrations(readdirSync(migrationsDir), []), [
+    { name: "0001_auth.sql", path: "0001_auth.sql" },
     { name: "0002_shortline.sql", path: "0002_shortline.sql" },
     { name: "0003_shortline_reliability.sql", path: "0003_shortline_reliability.sql" },
     { name: "0004_shortline_live.sql", path: "0004_shortline_live.sql" },
     { name: "0005_shortline_live_total.sql", path: "0005_shortline_live_total.sql" },
   ]);
   assert.ok(readdirSync(join(migrationsDir, "auth")).includes("0001_auth.sql"));
-  assert.equal(readdirSync(migrationsDir).includes("0001_auth.sql"), false);
+  assert.equal(readdirSync(migrationsDir).includes("0001_auth.sql"), true);
 });
 
 test("this workspace's auth schema copy is byte-identical to its source", () => {

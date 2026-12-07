@@ -12,10 +12,11 @@
  * No DATABASE_URL (local / preview builds) -> skip; the PGLite fallback applies
  * the same files at startup instead (see src/lib/db.ts).
  */
-import { readdir, readFile } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import pg from "pg";
+import { applyPendingMigrations } from "./apply-pending-migrations.mjs";
 import { pendingMigrations } from "./migration-plan.mjs";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -45,35 +46,28 @@ async function main() {
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
   const client = await pool.connect();
   try {
-    await client.query(
-      "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
-    );
-    const applied = (await client.query("SELECT name FROM _migrations")).rows.map(
-      (r) => r.name,
-    );
-
-    let count = 0;
-    for (const { name } of pendingMigrations(entries, applied)) {
-      const text = await readFile(join(migrationsDir, name), "utf8");
-      try {
-        await client.query("BEGIN");
-        // pg's simple-query protocol runs a whole multi-statement file at once.
-        await client.query(text);
-        await client.query("INSERT INTO _migrations (name) VALUES ($1)", [name]);
-        await client.query("COMMIT");
-      } catch (err) {
-        console.error(`[migrate] error applying ${name}`);
+    const names = await applyPendingMigrations(migrationsDir, {
+      query: (text, params) => client.query(text, params),
+      transaction: async (fn) => {
         try {
-          await client.query("ROLLBACK");
-        } catch {
-          // ROLLBACK fails when the connection died — keep the original error.
+          await client.query("BEGIN");
+          await fn({
+            exec: (text) => client.query(text),
+            query: (text, params) => client.query(text, params),
+          });
+          await client.query("COMMIT");
+        } catch (error) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            // ROLLBACK fails when the connection died — keep the original error.
+          }
+          throw error;
         }
-        throw err;
-      }
-      console.log(`[migrate] applied ${name}`);
-      count += 1;
-    }
-    console.log(count ? `[migrate] done — ${count} migration(s) applied.` : "[migrate] up to date.");
+      },
+    });
+    for (const name of names) console.log(`[migrate] applied ${name}`);
+    console.log(names.length ? `[migrate] done — ${names.length} migration(s) applied.` : "[migrate] up to date.");
   } finally {
     client.release();
     await pool.end();
@@ -81,10 +75,11 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[migrate] failed:", err?.message || err);
+  const redact = (value) => String(value).replace(/postgres(?:ql)?:\/\/\S+/gi, "postgres://redacted");
+  console.error("[migrate] failed:", redact(err?.message || err));
   // pg errors carry the context needed to debug a bad SQL file.
   for (const key of ["code", "detail", "hint", "position", "where"]) {
-    if (err?.[key] != null) console.error(`[migrate]   ${key}: ${err[key]}`);
+    if (err?.[key] != null) console.error(`[migrate]   ${key}: ${redact(err[key])}`);
   }
   process.exit(1);
 });

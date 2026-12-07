@@ -1,4 +1,5 @@
 import { pendingMigrations } from "../../scripts/migration-plan.mjs";
+import { applyPendingMigrations } from "../../scripts/apply-pending-migrations.mjs";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 
@@ -108,6 +109,37 @@ function createNeonSql(): Promise<Sql> {
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
     const pool = new Pool({ connectionString: databaseUrl });
+    try {
+      const applied = await applyPendingMigrations(path.join(process.cwd(), "migrations"), {
+        query: (text: string, params?: unknown[]) => pool.query(text, params),
+        transaction: async (fn) => {
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            await fn({
+              exec: (text: string) => client.query(text),
+              query: (text: string, params?: unknown[]) => client.query(text, params),
+            });
+            await client.query("COMMIT");
+          } catch (error) {
+            try {
+              await client.query("ROLLBACK");
+            } catch {
+              // Keep the original error when the connection is already dead.
+            }
+            throw error;
+          } finally {
+            client.release();
+          }
+        },
+      });
+      if (applied.length > 0) {
+        console.info(`[shortline] applied migrations: ${applied.join(", ")}`);
+      }
+    } catch (error) {
+      await pool.end().catch(() => undefined);
+      throw error;
+    }
     const transaction = async <T>(fn: (sql: Sql) => Promise<T>): Promise<T> => {
       const client = await pool.connect();
       try {

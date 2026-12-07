@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { redactSensitiveText } from "../auth/admin-policy.ts";
 import { runDesk, runManagementPass } from "./cycle.server.ts";
 import { claimWorkerLease, releaseWorkerLease } from "./store.ts";
 import { resolveConfig } from "./types.ts";
@@ -14,6 +15,14 @@ const globalRef = globalThis as typeof globalThis & {
  * the current process (including Vite HMR reloads).
  */
 export function startDeskWorker(): void {
+  void import("../auth/admin-bootstrap.server.ts")
+    .then((mod) => mod.ensureSingleAdmin())
+    .catch((error: unknown) => {
+      console.error(
+        "[shortline] admin setup failed",
+        redactSensitiveText(error instanceof Error ? error.message : "failed"),
+      );
+    });
   if (globalRef.__shortlineWorker) return;
   const config = resolveConfig(process.env);
   const owner = `${hostname()}-${process.pid}`;
@@ -21,8 +30,11 @@ export function startDeskWorker(): void {
     intervalMs: config.cycleIntervalMs,
     run: async (phase) => {
       const ttl = Math.max(config.cycleIntervalMs * 3, 90_000);
-      const claimed = await claimWorkerLease(owner, ttl).catch((error) => {
-        console.error("[shortline] lease failed", error);
+      const claimed = await claimWorkerLease(owner, ttl).catch((error: unknown) => {
+        console.error(
+          "[shortline] lease failed",
+          redactSensitiveText(error instanceof Error ? error.message : "failed"),
+        );
         return false;
       });
       if (!claimed) {
@@ -40,7 +52,10 @@ export function startDeskWorker(): void {
   };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
-  void worker.start().catch((error) => {
-    console.error("[shortline] worker failed", error);
+  void worker.start().catch((error: unknown) => {
+    console.error(
+      "[shortline] worker failed",
+      redactSensitiveText(error instanceof Error ? error.message : "failed"),
+    );
   });
 }

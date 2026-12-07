@@ -1,4 +1,5 @@
 import { getRequest } from "@tanstack/react-start/server";
+import { readAdminMode } from "./admin-policy";
 import { gateIdentityEnabled } from "./gate-identity.server";
 import { auth, authConfigured } from "./server";
 
@@ -14,16 +15,21 @@ import { auth, authConfigured } from "./server";
 
 /** True when a real database is configured server-side. */
 const databaseConfigured = Boolean(process.env.DATABASE_URL?.trim());
+const adminMode = readAdminMode(process.env);
 
 /** Re-export so callers can branch on it without importing `server.ts`. */
 export { authConfigured };
 
-if (databaseConfigured && !authConfigured) {
+if (databaseConfigured && !authConfigured && adminMode.state === "off") {
   console.error(
     "[auth] DATABASE_URL is set but auth is disabled (VITE_AUTH_ENABLED=false) " +
       "— requireUserId() will reject every request (fail closed) rather than " +
       "share one dev user on a real database.",
   );
+}
+
+if (adminMode.state === "misconfigured") {
+  console.error(`[shortline] private admin misconfigured: ${adminMode.problems.join(" ")}`);
 }
 
 /** Dev fallback user id, used only when auth is disabled (VITE_AUTH_ENABLED=false). */
@@ -57,11 +63,12 @@ export type VerifiedUser = { id: string; email: string | null };
 export async function getSessionUser(
   bearerToken?: string,
 ): Promise<VerifiedUser | null> {
-  if (!authConfigured && !gateIdentityEnabled()) return null;
+  const adminOn = readAdminMode(process.env).state === "on";
+  if (!authConfigured && !gateIdentityEnabled() && !adminOn) return null;
   const request = getRequest();
   if (!request) return null;
   let headers = request.headers;
-  if (bearerToken) {
+  if (bearerToken && !adminOn) {
     headers = new Headers(request.headers);
     headers.set("Authorization", `Bearer ${bearerToken}`);
   }
@@ -82,6 +89,13 @@ export async function getSessionUser(
  * - Auth disabled + no database -> the shared dev user id.
  */
 export async function requireUserId(bearerToken?: string): Promise<string> {
+  const mode = readAdminMode(process.env);
+  if (mode.state === "misconfigured") throw new UnauthorizedError();
+  if (mode.state === "on") {
+    const user = await getSessionUser(bearerToken);
+    if (!user || user.email?.toLowerCase() !== mode.config.email) throw new UnauthorizedError();
+    return user.id;
+  }
   if (!authConfigured && !gateIdentityEnabled()) {
     if (databaseConfigured) {
       throw new Error(

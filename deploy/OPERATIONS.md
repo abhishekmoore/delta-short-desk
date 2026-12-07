@@ -2,6 +2,12 @@
 
 Paper is the default. Nothing in this file arms live trading. No live order has been placed by the implementation itself.
 
+## Private administrator
+
+The laptop can leave admin variables unset. The VPS should set `SHORTLINE_REQUIRE_ADMIN=true` plus `SHORTLINE_ADMIN_EMAIL`, a 12-character password or `SHORTLINE_ADMIN_PASSWORD_HASH`, `BETTER_AUTH_SECRET`, and `BETTER_AUTH_URL`. None of those belong in a `VITE_` variable or in git. Sign-in is email and password for that one account. Public registration is refused. Google and X are not used for this mode. The cookie is HTTP-only, Secure, and SameSite=Lax, so the site needs TLS. A session lasts 12 hours and is not extended by activity. Failed sign-ins are limited to 5 per email and 40 overall in 15 minutes, in memory, so a restart clears the lock. `GET /api/health` stays unauthenticated and omits the worker owner, keys, and wallet.
+
+`npm run admin:setup` applies the account. Process start does too. It does not arm a trial and it does not place an order.
+
 ## API key
 
 Create a Delta Exchange India key with read and trade only. Do not enable withdrawals. Put it only in the environment, never in git:

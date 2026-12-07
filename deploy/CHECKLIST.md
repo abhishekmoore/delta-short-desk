@@ -64,11 +64,68 @@ LIVE_MAX_LEVERAGE=2
 DESK_CYCLE_MS=60000
 SLIPPAGE_BPS=5
 DATABASE_URL=postgres://shortline:replace-this-password@127.0.0.1:5432/shortline
+SHORTLINE_REQUIRE_ADMIN=true
+SHORTLINE_ADMIN_EMAIL=you@example.com
+SHORTLINE_ADMIN_PASSWORD=replace-with-12-plus-characters
+BETTER_AUTH_SECRET=replace-with-32-plus-random-characters
+BETTER_AUTH_URL=https://desk.example.com
 # DELTA_API_KEY=
 # DELTA_API_SECRET=
 ```
 
 `LIVE_TRADING_ENABLED=true` does not enable orders. `DESK_LIVE_UNLOCK` does not arm a trial by itself. There is no startup arm.
+
+Generate the secret on the VPS, not in git:
+
+```bash
+openssl rand -hex 32
+```
+
+The session cookie is `HttpOnly`, `Secure`, and `SameSite=Lax`. Browsers drop it on plain `http://` except localhost, so terminate TLS and set `BETTER_AUTH_URL` to that exact `https://` origin. There is no public registration and no Google or X login on this path.
+
+To store a hash instead of the password, on the VPS:
+
+```bash
+sudo -u shortline bash -lc 'cd /opt/shortline && set -a && . /etc/shortline.env && set +a && npm run admin:hash'
+```
+
+Put the printed line in `SHORTLINE_ADMIN_PASSWORD_HASH` and remove `SHORTLINE_ADMIN_PASSWORD`. Then:
+
+```bash
+sudo -u shortline bash -lc 'cd /opt/shortline && set -a && . /etc/shortline.env && set +a && npm run admin:setup'
+```
+
+Restart the service after any auth env change. The process also creates the one administrator on startup, in one transaction that only touches the auth tables `user`, `session`, and `account`. It does not update the paper book, trials, audits, or positions. A restart with the same password hash does not rewrite the account and does not sign the administrator out. A different hash replaces the credential and deletes only that administrator's sessions. Any other auth user is removed. If `SHORTLINE_REQUIRE_ADMIN=true` and the account settings are incomplete, or `BETTER_AUTH_URL` is not `https://`, the dashboard and live controls stay locked and `GET /api/health` returns 503 without the password or the database URL.
+
+## 3b. Existing VPS upgrade
+
+Do not drop or recreate the database. Migrations `0002` through `0005` are already recorded and are not run again. `0001_auth.sql` only creates the Better Auth tables with `IF NOT EXISTS`.
+
+```bash
+sudo -u shortline bash -lc 'cd /opt/shortline && git pull && set -a && . /etc/shortline.env && set +a && npm ci && npm run build:vps'
+```
+
+`npm run build:vps` runs the migrator when `DATABASE_URL` is set. Process start runs the same pending-file check again, so a forgotten export still applies `0001_auth.sql` once. Already recorded files are skipped.
+
+Put Nginx on 443 and keep Node on `127.0.0.1:8080`. `BETTER_AUTH_URL` must be that public origin with no path, for example `https://desk.example.com`. The app sets `Secure` on the cookie itself, so the hop from Nginx to Node can stay HTTP.
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name desk.example.com;
+  ssl_certificate     /etc/ssl/desk/fullchain.pem;
+  ssl_certificate_key /etc/ssl/desk/privkey.pem;
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+}
+```
+
+Do not publish port 8080. A browser will store the `__Host-` cookie only for that exact HTTPS host.
 
 ```bash
 sudo chown root:shortline /etc/shortline.env

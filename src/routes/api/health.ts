@@ -9,7 +9,9 @@ export const Route = createFileRoute("/api/health")({
   server: {
     handlers: {
       GET: async () => {
+        const { readAdminMode, toPublicHealth } = await import("@/lib/auth/admin-policy");
         const config = resolveConfig(process.env);
+        const admin = readAdminMode(process.env);
         try {
           const runtime = await loadRuntime();
           const book = await loadBook(config.startingEquity);
@@ -28,36 +30,30 @@ export const Route = createFileRoute("/api/health")({
             now: Date.now(),
             killed: trial?.killedAt != null,
           });
-          return Response.json(
-            {
-              ok: check.ok,
-              paper: true,
-              liveTradingEnabled: false,
-              liveMode: gate.mode,
-              liveEntries: gate.entriesAllowed,
-              service: "shortline",
-              stale: check.stale,
-              entriesBlocked: runtime.entriesBlocked,
-              reasons: check.reasons,
-              worker: runtime,
-            },
-            { status: check.ok ? 200 : 503 },
-          );
+          const reasons = [...check.reasons];
+          if (admin.state === "misconfigured") reasons.push("Private admin authentication is misconfigured.");
+          const body = toPublicHealth({
+            ok: check.ok && admin.state !== "misconfigured",
+            stale: check.stale,
+            entriesBlocked: runtime.entriesBlocked,
+            liveMode: gate.mode,
+            liveEntries: gate.entriesAllowed,
+            reasons,
+          });
+          const status = check.ok && admin.state !== "misconfigured" ? 200 : 503;
+          return Response.json(body, { status, headers: { "cache-control": "no-store" } });
         } catch (error) {
           const message = error instanceof Error ? error.message : "Health check failed.";
           return Response.json(
-            {
+            toPublicHealth({
               ok: false,
-              paper: true,
-              liveTradingEnabled: false,
-              liveMode: "PAPER",
-              liveEntries: false,
-              service: "shortline",
               stale: true,
               entriesBlocked: true,
+              liveMode: "PAPER",
+              liveEntries: false,
               reasons: [message],
-            },
-            { status: 503 },
+            }),
+            { status: 503, headers: { "cache-control": "no-store" } },
           );
         }
       },
