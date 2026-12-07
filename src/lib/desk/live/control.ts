@@ -2,7 +2,7 @@ import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, TRIAL_MS, UNLOCK_VALUE, assessTr
 import { createDeltaExchange } from "./http.ts";
 import { auditLive, loadLastAudit, loadTrial, saveTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
-import { parsePosition } from "./reconcile.ts";
+import { readMarginedBook } from "./reconcile.ts";
 import { presentExecution, releaseToPaperDecision } from "./safety.ts";
 import { runLiveSession, type LiveIntent } from "./session.ts";
 import { probeAccount } from "./probe.ts";
@@ -58,16 +58,9 @@ function textOrNull(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function openSizes(body: unknown): number[] {
-  if (!body || typeof body !== "object") return [];
-  const record = body as { success?: unknown; result?: unknown };
-  if (record.success === false) throw new Error("Delta rejected the position read.");
-  const result = "result" in record ? record.result : body;
-  const rows = Array.isArray(result) ? result : [];
-  return rows
-    .map(parsePosition)
-    .filter((row): row is NonNullable<typeof row> => row != null)
-    .map((row) => row.size);
+function openSizes(body: unknown): number[] | null {
+  const book = readMarginedBook(body);
+  return book.ok ? book.sizes : null;
 }
 
 function killIntent(trial: TrialRow, now: number): LiveIntent {

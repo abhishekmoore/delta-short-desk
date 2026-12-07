@@ -6,6 +6,7 @@ import { assessTrial, TRIAL_MS, UNLOCK_VALUE } from "./live/gate.ts";
 import type { TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { DELTA_INDIA_INR_PER_USD } from "./live/fx.ts";
+import { readMarginedBook } from "./live/reconcile.ts";
 import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { liveLeverage, sizeIsolatedShort } from "./live/size.ts";
 import {
@@ -559,3 +560,108 @@ test("risk caps stay short-only, 2x, 5% isolated, and contract value is not assu
   assert.ok(fraction.marginInr <= 100_000 * 0.05 + 1e-6);
   assert.equal(Math.round(fraction.notionalInr), Math.round(fraction.qty * 100 * 0.001 * 85));
 });
+
+test("wallet or margin failure still reconciles an open short and does not call it flat", async () => {
+  let closes = 0;
+  const walletDown = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") throw new Error("wallet down");
+    if (call.method === "POST" && call.body?.reduce_only === "true") closes += 1;
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/positions") return ok(closes > 0 ? { size: 0 } : { size: -4 });
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    return undefined;
+  });
+  const held = await runLiveSession(walletDown.exchange, intent({ entriesAllowed: false, kill: true }));
+  assert.equal(held.status, "flattened");
+  assert.equal(held.positionSize, 0);
+  assert.equal(held.positionConfirmed, true);
+  assert.equal(walletDown.calls.some((call) => call.path === "/v2/positions/margined"), true);
+  assert.equal(closes > 0, true);
+  assert.equal(walletDown.calls.some((call) => call.body?.side === "sell"), false);
+
+  const protectedBook = scripted((call) => {
+    if (call.path === "/v2/sub_accounts") throw new Error("margin down");
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    return undefined;
+  });
+  const kept = await runLiveSession(protectedBook.exchange, intent({ entriesAllowed: true, riskApproved: true }));
+  assert.equal(kept.status, "protected");
+  assert.equal(kept.positionSize, -4);
+  assert.equal(kept.positionConfirmed, true);
+  assert.equal(protectedBook.calls.some((call) => call.method === "POST"), false);
+
+  const flat = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") throw new Error("wallet down");
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    return undefined;
+  });
+  const blocked = await runLiveSession(flat.exchange, intent());
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.positionConfirmed, true);
+  assert.equal(blocked.positionSize, 0);
+  assert.equal(flat.calls.some((call) => call.method === "POST"), false);
+});
+
+test("an unreadable position book is not reported flat and sends no order", async () => {
+  const thrown = scripted((call) => {
+    if (call.path === "/v2/positions/margined") throw new Error("positions down");
+    return undefined;
+  });
+  const failed = await runLiveSession(thrown.exchange, intent({ kill: true }));
+  assert.equal(failed.positionConfirmed, false);
+  assert.equal(failed.positionSize, null);
+  assert.equal(failed.status === "flattened" || failed.status === "killed", false);
+  assert.match(failed.alert ?? "", /not treated as flat/);
+  assert.equal(thrown.calls.some((call) => call.method === "POST"), false);
+  assert.equal(thrown.calls.some((call) => call.path === "/v2/wallet/balances"), false);
+
+  const objectBook = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok({ positions: [] });
+    return undefined;
+  });
+  const unknown = await runLiveSession(objectBook.exchange, intent({ kill: true }));
+  assert.equal(unknown.positionConfirmed, false);
+  assert.equal(unknown.positionSize, null);
+  assert.equal(objectBook.calls.some((call) => call.method === "POST"), false);
+  assert.equal(objectBook.calls.some((call) => call.path === "/v2/wallet/balances"), false);
+});
+
+test("return to paper treats only an explicit position list as flat", () => {
+  const empty = readMarginedBook({ success: true, result: [] });
+  assert.equal(empty.ok, true);
+  if (empty.ok) {
+    assert.deepEqual(empty.sizes, []);
+    assert.equal(releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: empty.sizes }).ok, true);
+  }
+  assert.equal(readMarginedBook([]).ok, true);
+
+  const objectResult = readMarginedBook({ success: true, result: { positions: [] } });
+  assert.equal(objectResult.ok, false);
+  const missing = readMarginedBook({ success: true });
+  assert.equal(missing.ok, false);
+  const rejected = readMarginedBook({ success: false, result: [] });
+  assert.equal(rejected.ok, false);
+  const malformed = readMarginedBook({ success: true, result: [{ size: "nope" }] });
+  assert.equal(malformed.ok, false);
+  const mixed = readMarginedBook({
+    success: true,
+    result: [shortRow, { product_id: 28, product_symbol: "ETHUSD" }],
+  });
+  assert.equal(mixed.ok, false);
+  for (const unread of [objectResult, missing, rejected, malformed, mixed]) {
+    assert.equal(unread.ok, false);
+    const decision = releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: null });
+    assert.equal(decision.ok, false);
+    if (!decision.ok) assert.match(decision.error, /not applied/);
+  }
+  const open = readMarginedBook({ success: true, result: [shortRow] });
+  assert.equal(open.ok, true);
+  if (open.ok) {
+    assert.deepEqual(open.sizes, [-4]);
+    const decision = releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: open.sizes });
+    assert.equal(decision.ok, false);
+  }
+});
+

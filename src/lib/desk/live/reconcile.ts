@@ -52,6 +52,57 @@ export function parsePosition(row: unknown): ExchangePosition | null {
   };
 }
 
+const NOT_FLAT = "The book was not treated as flat.";
+
+/**
+ * Margined position payload. An empty list is flat. Anything else that is not
+ * a list of readable rows is unknown, including an object, a missing result,
+ * success:false, and a mix of valid and invalid rows. Unknown is not flat.
+ */
+export function readMarginedBook(
+  body: unknown,
+): { ok: true; positions: ExchangePosition[]; sizes: number[] } | { ok: false; reason: string } {
+  const rows = marginedRows(body);
+  if (!rows.ok) return { ok: false, reason: `${rows.reason} ${NOT_FLAT}` };
+  const positions: ExchangePosition[] = [];
+  const sizes: number[] = [];
+  for (const row of rows.rows) {
+    const known = knownPositionRow(row);
+    if (!known.ok) {
+      return { ok: false, reason: `A position row could not be parsed. ${NOT_FLAT}` };
+    }
+    sizes.push(known.size);
+    if (known.position) positions.push(known.position);
+  }
+  return { ok: true, positions, sizes };
+}
+
+function marginedRows(body: unknown): { ok: true; rows: unknown[] } | { ok: false; reason: string } {
+  if (Array.isArray(body)) return { ok: true, rows: body };
+  if (!body || typeof body !== "object") return { ok: false, reason: "Position response was not a list." };
+  const record = body as Record<string, unknown>;
+  if (record.success === false) return { ok: false, reason: "Position read was rejected." };
+  if (!("result" in record)) return { ok: false, reason: "Position response has no result." };
+  if (!Array.isArray(record.result)) return { ok: false, reason: "Position result was not a list." };
+  return { ok: true, rows: record.result };
+}
+
+/** Size 0 is a real flat row. A missing size, id, or symbol is not a position and is not dropped. */
+function knownPositionRow(
+  row: unknown,
+): { ok: true; size: number; position: ExchangePosition | null } | { ok: false } {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return { ok: false };
+  const item = row as Record<string, unknown>;
+  const size = Number(item.size);
+  const productId = Number(item.product_id);
+  const symbol = String(item.product_symbol ?? "");
+  if (!Number.isFinite(size) || !Number.isFinite(productId) || symbol.length === 0) return { ok: false };
+  if (size === 0) return { ok: true, size: 0, position: null };
+  const position = parsePosition(row);
+  if (!position) return { ok: false };
+  return { ok: true, size: position.size, position };
+}
+
 function contractValueOf(item: Record<string, unknown>): number | null {
   const direct = Number(item.contract_value);
   if (Number.isFinite(direct) && direct > 0) return direct;
