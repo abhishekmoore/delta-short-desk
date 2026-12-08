@@ -64,6 +64,7 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     trialId: "current",
     entriesAllowed: true,
     kill: false,
+    armedAt: 1_700_000_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 250_000,
     heldSymbol: null,
