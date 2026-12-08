@@ -363,7 +363,7 @@ test("open loss still triggers the fixed cap when external cashflows make wallet
     return undefined;
   });
   const report = await runLiveSession(book.exchange, intent());
-  assert.equal(report.status, "flattened");
+  assert.equal(report.status, "flattened", report.error ?? report.alert ?? "no report details");
   assert.match(report.error ?? "", /mark loss alone reached the fixed 500 INR trial cap/);
   assert.equal(book.calls.some((call) => call.body?.reduce_only === "true"), true);
   assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
