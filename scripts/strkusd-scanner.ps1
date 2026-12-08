@@ -29,11 +29,11 @@ function Get-ClosedCandles([string]$Resolution, [int]$Seconds) {
       if (($time + $Seconds) -le $now) {
         [PSCustomObject]@{
           Time = $time
-          Open = Num $row.open
-          High = Num $row.high
-          Low = Num $row.low
-          Close = Num $row.close
-          Volume = Num $row.volume
+          Open = (Num $row.open)
+          High = (Num $row.high)
+          Low = (Num $row.low)
+          Close = (Num $row.close)
+          Volume = (Num $row.volume)
         }
       }
     }
@@ -150,10 +150,10 @@ try {
     Bid = $bid
     Ask = $ask
     SpreadBps = [Math]::Round((($ask - $bid) / (($ask + $bid) / 2.0)) * 10000.0, 2)
-    Funding = Num $t.funding_rate
-    OIContracts = Num $t.oi_contracts
-    OIValueUSD = Num $t.oi_value_usd
-    OIChange6hUSD = Num $t.oi_change_usd_6h
+    Funding = (Num $t.funding_rate)
+    OIContracts = (Num $t.oi_contracts)
+    OIValueUSD = (Num $t.oi_value_usd)
+    OIChange6hUSD = (Num $t.oi_change_usd_6h)
     TickerAgeSeconds = $age
   } | Format-List
 
