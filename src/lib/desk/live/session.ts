@@ -895,7 +895,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   if (!loss.measured) {
     return report({
       status: "blocked",
-      error: loss.reason,
+      error: cashflowError ?? loss.reason,
       walletAvailableInr: availableInr,
       marginMode,
     });
