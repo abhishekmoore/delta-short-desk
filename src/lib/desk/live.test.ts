@@ -688,6 +688,10 @@ test("the read-only probe never places or cancels an order", async () => {
   assert.equal(report.suitable, false);
   assert.equal(report.positionCount, 1);
   assert.equal(report.marginMode, "isolated");
+  assert.equal(report.walletUserId, 42);
+  assert.deepEqual(report.marginAccounts, [
+    { id: 42, isSubAccount: false, marginMode: "isolated", matchesWalletUserId: true },
+  ]);
   assert.equal(report.leverage, "2");
   assert.equal(report.product?.symbol, "BTCUSD");
   assert.equal(report.product?.settlingAsset, "USD");
