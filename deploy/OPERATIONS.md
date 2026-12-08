@@ -16,7 +16,7 @@ Create a Delta Exchange India key with read and trade only. Do not enable withdr
 DESK_LIVE_UNLOCK=I_UNDERSTAND_LIVE_RISK
 DELTA_API_KEY=
 DELTA_API_SECRET=
-LIVE_MAX_LEVERAGE=2
+LIVE_MAX_LEVERAGE=3
 DELTA_API_BASE=https://api.india.delta.exchange
 # Set to isolated only after manually confirming Isolated in Delta India UI
 DELTA_MARGIN_MODE_MANUAL_CONFIRMATION=isolated

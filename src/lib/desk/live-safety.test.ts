@@ -593,9 +593,11 @@ test("market data failure still reconciles an open position and does not enter",
   assert.equal(resolveConfig({ LIVE_TRADING_ENABLED: "true" }).liveTradingEnabled, false);
 });
 
-test("risk caps stay short-only, 2x, 5% isolated, and contract value is not assumed to be 1", () => {
+test("risk caps stay short-only, max 5x, 5% isolated, and contract value is not assumed to be 1", () => {
   assert.equal(DELTA_INDIA_INR_PER_USD, 85);
-  assert.equal(liveLeverage({ configuredCap: 100, exchangeCap: 100 }), 2);
+  assert.equal(liveLeverage({ configuredCap: 100, exchangeCap: 100 }), 5);
+  assert.equal(liveLeverage({ configuredCap: 3, exchangeCap: 100 }), 3);
+  assert.equal(liveLeverage({ configuredCap: 3, exchangeCap: 2 }), 2);
   const unit = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 100_000,

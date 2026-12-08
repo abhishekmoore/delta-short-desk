@@ -953,14 +953,44 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     });
   }
 
-  const currentLeverage = readLeverage(
-    await call({ method: "GET", path: `/v2/products/${intent.productId}/orders/leverage` }),
-  );
-  if (currentLeverage !== sized.leverage) {
-    await call({
-      method: "POST",
-      path: `/v2/products/${intent.productId}/orders/leverage`,
-      body: { leverage: String(sized.leverage) },
+  const leveragePath = `/v2/products/${intent.productId}/orders/leverage`;
+  let currentLeverage: number | null = null;
+  try {
+    currentLeverage = readLeverage(await call({ method: "GET", path: leveragePath }));
+    if (currentLeverage == null || currentLeverage < 1) {
+      return report({
+        status: "blocked",
+        error: "Exchange leverage could not be read. No entry order was sent.",
+        walletAvailableInr: availableInr,
+        marginMode,
+      });
+    }
+    if (currentLeverage !== sized.leverage) {
+      await call({
+        method: "POST",
+        path: leveragePath,
+        body: { leverage: String(sized.leverage) },
+      });
+    }
+    // Never trust the write acknowledgement: verify the effective setting with a fresh exchange read.
+    const verifiedLeverage = readLeverage(await call({ method: "GET", path: leveragePath }));
+    if (verifiedLeverage !== sized.leverage) {
+      return report({
+        status: "blocked",
+        error: `Exchange leverage verification failed: requested ${sized.leverage}x, exchange reports ${verifiedLeverage == null ? "unavailable" : `${verifiedLeverage}x`}. No entry order was sent.`,
+        walletAvailableInr: availableInr,
+        marginMode,
+        leverage: verifiedLeverage,
+      });
+    }
+    currentLeverage = verifiedLeverage;
+  } catch {
+    return report({
+      status: "blocked",
+      error: "Could not set and verify the exchange leverage. No entry order was sent.",
+      walletAvailableInr: availableInr,
+      marginMode,
+      leverage: currentLeverage,
     });
   }
 
