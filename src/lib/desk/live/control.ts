@@ -4,7 +4,7 @@ import { auditLive, loadLastAudit, loadTrial, saveTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { readMarginedBook, readOrderBook } from "./reconcile.ts";
 import { presentExecution, releaseToPaperDecision } from "./safety.ts";
-import { ORDER_LIST_QUERY, runLiveSession, type LiveIntent } from "./session.ts";
+import { ORDER_LIST_QUERY } from "./session.ts";
 import { probeAccount } from "./probe.ts";
 import { liveExecutionInFlight, withLiveLock } from "./lock.ts";
 import { loadRuntime } from "../store.ts";
@@ -80,44 +80,6 @@ function textOrNull(value: unknown): string | null {
 function openSizes(body: unknown): number[] | null {
   const book = readMarginedBook(body);
   return book.ok ? book.sizes : null;
-}
-
-function killIntent(trial: TrialRow, now: number): LiveIntent {
-  return {
-    apiBase: INDIA_API_ORIGIN,
-    now,
-    cycleBucket: Math.floor(now / 60_000),
-    trialId: trial.id,
-    entriesAllowed: false,
-    kill: true,
-    armedAvailableInr: trial.armedAvailableInr,
-    armedTotalInr: trial.armedTotalInr,
-    heldSymbol: null,
-    heldStopUsd: null,
-    tickSize: null,
-    symbol: null,
-    productId: null,
-    settlingAsset: "",
-    quotingAsset: "",
-    contractType: "",
-    notionalType: "",
-    tradable: false,
-    tradableReason: null,
-    entryUsd: null,
-    stopUsd: null,
-    takeProfitUsd: null,
-    contractValue: null,
-    initialMargin: null,
-    exchangeLeverageCap: 1,
-    configuredLeverageCap: 2,
-    feeRate: 0,
-    fundingRate: 0,
-    slippageBps: 100,
-    minQty: 1,
-    maxQty: null,
-    riskApproved: false,
-    riskApprovedQty: 0,
-  };
 }
 
 export async function livePanel(now = Date.now()): Promise<LivePanel> {
@@ -290,28 +252,13 @@ async function killLiveTrialLocked(confirm: string, now: number): Promise<LivePa
       manual: outage.manual || !trialLoaded,
       authorityRevoked: managementAuthorityRevoked(),
     });
-  } else if (apiKey && apiSecret && trial) {
-    try {
-      const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
-      const last = await loadLastAudit("live-pass").catch(() => null);
-      const stop = Number(last?.payload.stopUsd);
-      const symbol = typeof last?.payload.positionSymbol === "string" ? last.payload.positionSymbol : null;
-      const intent = killIntent({ ...trial, killedAt: now }, now);
-      if (symbol) intent.symbol = symbol;
-      if (symbol) intent.heldSymbol = symbol;
-      if (Number.isFinite(stop) && stop > 0) {
-        intent.stopUsd = stop;
-        intent.heldStopUsd = stop;
-      }
-      const result = await runLiveSession(exchange, intent);
-      await auditLive("live-pass", result);
-    } catch (error) {
-      await auditLive("live-error", {
-        message: error instanceof Error ? error.message : "Kill flatten failed. The next worker cycle will retry.",
-      }).catch(() => {
-        setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. The kill was not repeated." });
-      });
-    }
+  } else {
+    setDeskMonitor({
+      databaseUnavailable: !trialLoaded,
+      observeOnly: true,
+      manual: true,
+      phrase: "KILL LATCHED. No order was sent. Set SHORTLINE_STATE_DIR before a close can be managed.",
+    });
   }
   return livePanel(now);
 }
