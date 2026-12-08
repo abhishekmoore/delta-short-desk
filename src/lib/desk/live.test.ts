@@ -108,6 +108,8 @@ function scripted(handler: (call: LiveCall) => unknown | undefined) {
           return { success: true, result: custom };
         }
         if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
+        if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
+        if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
         if (input.path === "/v2/sub_accounts") {
           return {
             success: true,
@@ -271,9 +273,15 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000, openPnlInr: 0 }).measured, false);
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
-  const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42);
+  const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined);
   assert.equal("marginMode" in mode && mode.marginMode, "isolated");
-  assert.equal("error" in marginModeFromSubaccounts([{ id: 7, margin_mode: "isolated" }], 42), true);
+  assert.equal("error" in marginModeFromSubaccounts([{ id: 7, margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined), true);
+  const mainAccount = marginModeFromSubaccounts([], 42, { success: true, result: { user_id: 42 } }, "isolated");
+  assert.deepEqual(mainAccount, { marginMode: "isolated", source: "manual_main_account_attestation" });
+  const unconfirmedMain = marginModeFromSubaccounts([], 42, { success: true, result: { user_id: 42 } }, undefined);
+  assert.equal("error" in unconfirmedMain, true);
+  const wrongIdentity = marginModeFromSubaccounts([], 42, { success: true, result: { user_id: 7 } }, "isolated");
+  assert.equal("error" in wrongIdentity, true);
 });
 
 test("order payloads match the documented limit, stop, reduce-only, and IOC fields", () => {
@@ -714,6 +722,7 @@ test("the probe accepts only an explicit empty book and refuses an unreadable on
           calls.push(input);
           if (input.method !== "GET") throw new Error("probe sent a write");
           if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
+          if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
           if (input.path === "/v2/sub_accounts") {
             return { success: true, result: [{ id: 42, margin_mode: "isolated" }] };
           }
@@ -766,6 +775,7 @@ test("a rejected or malformed wallet or margin payload is not a balance", async 
           calls.push(input);
           if (input.method !== "GET") throw new Error("probe sent a write");
           if (input.path === "/v2/wallet/balances") return wallet;
+          if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
           if (input.path === "/v2/sub_accounts") return margin;
           if (input.path === "/v2/positions/margined" || input.path === "/v2/orders") return { success: true, result: [] };
           if (input.path === "/v2/products") return { success: true, result: [] };
