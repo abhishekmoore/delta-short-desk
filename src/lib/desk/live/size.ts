@@ -202,6 +202,8 @@ export function measureDailyLoss(input: {
   armedAvailableInr: number;
   armedTotalInr: number | null;
   currentTotalInr: number | null;
+  /** Sum of current open-position mark-to-market P&L in INR; null means unmeasurable. */
+  openPnlInr: number | null;
 }): DailyLoss {
   if (!(input.armedAvailableInr > 0)) {
     return {
@@ -215,8 +217,18 @@ export function measureDailyLoss(input: {
       reason: "Wallet total INR was not captured at arm time or now. Position pnl fields are not used. New entries stay off.",
     };
   }
+  if (input.openPnlInr == null || !Number.isFinite(input.openPnlInr)) {
+    return {
+      measured: false,
+      reason: "Open-position mark-to-market P&L is unavailable. No new entry is permitted until it can be measured.",
+    };
+  }
   const limitInr = TRIAL_LOSS_CAP_INR;
-  const lossInr = Math.max(0, input.armedTotalInr - input.currentTotalInr);
+  // Wallet-total drawdown captures realised losses; open mark-to-market P&L
+  // captures the still-unrealised component. Profits do not replenish the cap.
+  const realisedWalletLossInr = Math.max(0, input.armedTotalInr - input.currentTotalInr);
+  const openLossInr = Math.max(0, -input.openPnlInr);
+  const lossInr = realisedWalletLossInr + openLossInr;
   return { measured: true, breached: lossInr >= limitInr - 1e-9, lossInr, limitInr, source: "inr-wallet-total" };
 }
 
