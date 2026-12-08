@@ -159,6 +159,7 @@ function filledQty(order: unknown): number | "unknown" {
 function openLoss(
   positions: ExchangePosition[],
   armedAvailableInr: number,
+  fallbackContractValue: (position: ExchangePosition) => number | null = () => null,
 ): { value: number | null; alert: string | null } {
   const open = positions.filter((position) => position.size !== 0);
   if (open.length === 0) return { value: 0, alert: null };
@@ -166,7 +167,7 @@ function openLoss(
   for (const position of open) {
     const pnl = vanillaOpenPnlInr({
       size: position.size,
-      contractValue: position.contractValue,
+      contractValue: position.contractValue ?? fallbackContractValue(position),
       entryUsd: position.entryPrice,
       markUsd: position.markPrice,
     });
@@ -425,7 +426,12 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   } catch {
     cashflowError = "Wallet transaction history could not be read. Trial loss cannot be measured.";
   }
-  const marked = openLoss(positions, intent.armedAvailableInr);
+  const marked = openLoss(positions, intent.armedAvailableInr, (position) =>
+    intent.productId === position.productId && intent.symbol === position.symbol &&
+    intent.contractValue != null && intent.contractValue > 0
+      ? intent.contractValue
+      : null,
+  );
   bookOpenPnl = marked.value;
   const loss = measureDailyLoss({
     armedAvailableInr: intent.armedAvailableInr,
