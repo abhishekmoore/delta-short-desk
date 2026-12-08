@@ -667,7 +667,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   });
   const combined501 = measureDailyLoss({
     armedAvailableInr: 5_000_000,
-    armedTotalInr: 4_999_800,
+    armedTotalInr: 5_000_000,
     currentTotalInr: 4_999_800,
     openPnlInr: -301,
   });
