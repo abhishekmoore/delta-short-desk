@@ -47,6 +47,7 @@ export type LiveIntent = {
   armedAt: number;
   /** Production live pass requires fresh position and mark-price snapshots before risk decisions. */
   requireFreshPositionData?: boolean;
+  heldProductId?: number | null;
   armedAvailableInr: number;
   armedTotalInr: number | null;
   heldSymbol: string | null;
@@ -300,16 +301,30 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
 
   if (intent.requireFreshPositionData) {
     const refreshed: ExchangePosition[] = [];
-    for (const position of positions) {
+    const knownById = new Map(positions.map((position) => [position.productId, position]));
+    const candidateIds = [...new Set([
+      ...positions.map((position) => position.productId),
+      ...(intent.heldProductId != null ? [intent.heldProductId] : []),
+      ...(intent.productId != null ? [intent.productId] : []),
+    ])];
+    for (const productId of candidateIds) {
+      const position = knownById.get(productId);
+      const symbol = position?.symbol ??
+        (productId === intent.heldProductId ? intent.heldSymbol : null) ??
+        (productId === intent.productId ? intent.symbol : null);
+      if (!symbol) return unknownBook("A real-time position candidate has no verified product symbol. No order was sent.");
       try {
         const rawPosition = await call({
           method: "GET",
           path: "/v2/positions",
-          query: `product_id=${position.productId}`,
+          query: `product_id=${productId}`,
         });
         const size = signedSize(rawPosition);
         if (size == null) return unknownBook(`Real-time position for ${position.symbol} was unreadable. No order was sent.`);
         if (size === 0) continue;
+        if (!position) {
+          return unknownBook(`Real-time API shows exposure in ${symbol}, but the margined book has no matching position details. No order was sent.`);
+        }
         const row = Array.isArray(rawPosition) ? rawPosition[0] : rawPosition;
         if (!row || typeof row !== "object" || Array.isArray(row)) {
           return unknownBook(`Real-time position details for ${position.symbol} were unreadable. No order was sent.`);
