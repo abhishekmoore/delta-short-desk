@@ -114,6 +114,7 @@ function scripted(handler: (call: LiveCall) => unknown | undefined) {
             result: [{ id: 42, margin_mode: "isolated", is_sub_account: false, account_name: "Main" }],
           };
         }
+        if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
         return { success: true, result: null };
       },
     },
