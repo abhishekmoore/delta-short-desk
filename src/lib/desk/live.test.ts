@@ -186,6 +186,23 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in duplicate && duplicate.error.includes("More than one"), true);
   const empty = selectInrFuturesWallet([{ ...walletRow, available_balance: "0" }]);
   assert.equal("error" in empty && empty.error.includes("zero"), true);
+  const inrZeroUsdFallback = selectInrFuturesWallet([
+    { ...walletRow, available_balance: "0", balance: "0" },
+    { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
+  ]);
+  assert.ok(!("error" in inrZeroUsdFallback));
+  if (!("error" in inrZeroUsdFallback)) {
+    assert.equal(inrZeroUsdFallback.asset, "USD");
+    assert.equal(inrZeroUsdFallback.available, 8337.65);
+    assert.equal(inrZeroUsdFallback.total, 8337.65);
+    assert.equal(inrZeroUsdFallback.userId, 42);
+  }
+  const invalidInrUsdFallback = selectInrFuturesWallet([
+    { ...walletRow, available_balance: "not-a-number", balance: "0" },
+    { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
+  ]);
+  assert.ok(!("error" in invalidInrUsdFallback));
+  if (!("error" in invalidInrUsdFallback)) assert.equal(invalidInrUsdFallback.available, 8337.65);
   const missingTotal = selectInrFuturesWallet([{ ...walletRow, balance: undefined }]);
   assert.equal("error" in missingTotal && missingTotal.error.includes("balance is missing or invalid"), true);
   const invalidTotal = selectInrFuturesWallet([{ ...walletRow, balance: "not-a-number" }]);
