@@ -109,6 +109,7 @@ function scripted(handler: (call: LiveCall) => unknown) {
         if (input.path === "/v2/sub_accounts") {
           return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
         }
+        if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
         if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
         return { success: true, result: null };
       },
