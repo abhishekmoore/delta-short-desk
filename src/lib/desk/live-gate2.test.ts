@@ -772,7 +772,7 @@ test("database outage refuses to invent a contract tick size for a missing stop"
       client_order_id: "cover-1",
       side: "buy",
       state: "open",
-      size: 2,
+      size: 4,
       reduce_only: true,
       stop_order_type: "stop_loss_order",
       stop_price: "11.5",
