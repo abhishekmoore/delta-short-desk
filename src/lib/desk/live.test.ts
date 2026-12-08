@@ -558,12 +558,17 @@ test("kill is flattened only when the position read is flat, otherwise it stays 
 
 test("a partial fill is protected only for the filled size, and a duplicate client id is not resent", async () => {
   let stopSize = 0;
+  let currentLeverage = "200";
   const partial = scripted((call) => {
     if (call.path === "/v2/profile") return { margin_mode: "isolated" };
     if (call.path === "/v2/wallet/balances") return [walletRow];
     if (call.path === "/v2/positions/margined") return [];
     if (call.path.startsWith("/v2/orders/client_order_id/")) return null;
-    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return { leverage: "200" };
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return { leverage: currentLeverage };
+    if (call.path.endsWith("/orders/leverage") && call.method === "POST") {
+      currentLeverage = String(call.body?.leverage);
+      return { leverage: currentLeverage };
+    }
     if (call.body?.side === "sell") {
       const size = Number(call.body.size);
       return { id: 7, size, unfilled_size: size - 4 };
@@ -601,6 +606,43 @@ test("a partial fill is protected only for the filled size, and a duplicate clie
   const skipped = await runLiveSession(duplicate.exchange, intent());
   assert.equal(skipped.status, "skip-duplicate");
   assert.equal(duplicate.calls.some((call) => call.method === "POST" && call.path === "/v2/orders"), false);
+});
+
+test("entry is blocked unless the exchange confirms the exact configured leverage after setting it", async () => {
+  let leverageReads = 0;
+  const mismatch = scripted((call) => {
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") {
+      leverageReads += 1;
+      return { leverage: leverageReads === 1 ? "25" : "25" };
+    }
+    if (call.path.endsWith("/orders/leverage") && call.method === "POST") {
+      return { leverage: String(call.body?.leverage) }; // A successful write acknowledgement is not proof of effective leverage.
+    }
+    if (call.path.startsWith("/v2/orders/client_order_id/")) return null;
+    return undefined;
+  });
+  const report = await runLiveSession(mismatch.exchange, intent());
+  assert.equal(report.status, "blocked");
+  assert.match(report.error ?? "", /requested 2x, exchange reports 25x/);
+  assert.equal(leverageReads, 2);
+  assert.equal(
+    mismatch.calls.some((call) => call.method === "POST" && call.path === "/v2/orders" && call.body?.side === "sell"),
+    false,
+  );
+
+  const unreadable = scripted((call) => {
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") throw new Error("read failed");
+    return undefined;
+  });
+  const failedRead = await runLiveSession(unreadable.exchange, intent());
+  assert.equal(failedRead.status, "blocked");
+  assert.match(failedRead.error ?? "", /Could not set and verify/);
+  assert.equal(
+    unreadable.calls.some((call) => call.method === "POST" && call.path === "/v2/orders" && call.body?.side === "sell"),
+    false,
+  );
 });
 
 test("startup reconciliation refuses a new entry while a short is already open", async () => {
