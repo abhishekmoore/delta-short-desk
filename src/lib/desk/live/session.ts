@@ -400,8 +400,10 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       : clientOrderIdForPosition(position);
 
   const stopHint = (position: ExchangePosition): number | null => {
-    if (intent.symbol === position.symbol && intent.stopUsd && intent.stopUsd > 0) return intent.stopUsd;
+    // A stop already bound to an open generation is authoritative. A fresh
+    // proposal for the same symbol must never silently move that stop.
     if (intent.heldSymbol === position.symbol && intent.heldStopUsd && intent.heldStopUsd > 0) return intent.heldStopUsd;
+    if (intent.symbol === position.symbol && intent.stopUsd && intent.stopUsd > 0) return intent.stopUsd;
     return null;
   };
   const expectedStopFor = (position: ExchangePosition): { clientOrderId: string; stopPrice: number } | null => {
