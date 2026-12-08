@@ -138,7 +138,12 @@ export async function maybeRunLive(
   if (dir && managementLockHeld()) {
     const token = await readManagementToken(dir);
     if (token && token.trialId === input.trial.id && token.releasedAt == null) {
-      intent.shortGeneration = token.shortGeneration;
+      // Reserve the next generation before an entry so its first stop ID
+      // remains the same after the exchange confirms the new short.
+      intent.shortGeneration =
+        token.confirmedShortSize == null || token.flatAt != null
+          ? token.shortGeneration + 1
+          : token.shortGeneration;
       if (token.productId != null) intent.heldProductId = token.productId;
       if (
         token.stopIntent &&
