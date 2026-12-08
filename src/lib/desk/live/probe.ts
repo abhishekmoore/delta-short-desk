@@ -15,6 +15,13 @@ export type ProbeProduct = {
   state: string | null;
 };
 
+export type MarginAccountDiagnostic = {
+  id: number | null;
+  isSubAccount: boolean | null;
+  marginMode: string | null;
+  matchesWalletUserId: boolean;
+};
+
 export type ProbeReport = {
   readOnly: true;
   suitable: boolean;
@@ -25,6 +32,8 @@ export type ProbeReport = {
   walletAvailableInr: number | null;
   walletTotalInr: number | null;
   walletUnitNote: string | null;
+  walletUserId: number | null;
+  marginAccounts: MarginAccountDiagnostic[];
   leverage: string | null;
   product: ProbeProduct | null;
   host: string;
@@ -76,6 +85,8 @@ function emptyProbe(reason: string): ProbeReport {
     walletAvailableInr: null,
     walletTotalInr: null,
     walletUnitNote: null,
+    walletUserId: null,
+    marginAccounts: [],
     leverage: null,
     product: null,
     host: INDIA_API_ORIGIN,
@@ -110,10 +121,21 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
   const walletRow = wallet && !("error" in wallet) ? wallet : null;
   let marginMode: string | null = null;
   let marginError: string | null = null;
+  let marginAccounts: MarginAccountDiagnostic[] = [];
   if (walletRow) {
     const marginList = readEnvelopeList(await raw({ method: "GET", path: ACCOUNT_MARGIN_PATH }), "Margin");
     if (!marginList.ok) marginError = marginList.reason;
     else {
+      marginAccounts = marginList.rows.map((row): MarginAccountDiagnostic => {
+        const item = row && typeof row === "object" ? (row as Record<string, unknown>) : {};
+        const idValue = Number(item.id);
+        return {
+          id: Number.isFinite(idValue) ? idValue : null,
+          isSubAccount: typeof item.is_sub_account === "boolean" ? item.is_sub_account : null,
+          marginMode: typeof item.margin_mode === "string" ? item.margin_mode : null,
+          matchesWalletUserId: Number.isFinite(idValue) && idValue === walletRow.userId,
+        };
+      });
       const resolvedMode = marginModeFromSubaccounts(marginList.rows, walletRow.userId);
       if ("marginMode" in resolvedMode) marginMode = resolvedMode.marginMode;
       else marginError = resolvedMode.error;
@@ -160,6 +182,8 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
     walletAvailableInr: walletRow ? walletRow.available : null,
     walletTotalInr: walletRow ? walletRow.total : null,
     walletUnitNote: walletRow ? walletRow.unitNote : null,
+    walletUserId: walletRow ? walletRow.userId : null,
+    marginAccounts,
     leverage,
     product,
     host: INDIA_API_ORIGIN,
