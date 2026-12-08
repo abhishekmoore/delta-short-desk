@@ -565,6 +565,8 @@ test("market data failure still reconciles an open position and does not enter",
               return ok([{ id: 42, margin_mode: "isolated", is_sub_account: false }]);
             }
             if (input.path === "/v2/positions/margined") return ok([shortRow]);
+            if (input.path === "/v2/positions" && input.query === "product_id=27") return ok({ size: -4, entry_price: "100" });
+            if (input.path === "/v2/tickers/BTCUSD") return ok({ symbol: "BTCUSD", mark_price: "101", timestamp: Math.floor(Date.now() / 1000) });
             if (input.path === "/v2/orders") return ok([pendingStop(4)]);
             return ok(null);
           },
