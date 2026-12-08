@@ -321,7 +321,7 @@ test("a stop timeout that the exchange accepted is not sent twice and is not fla
       stops += 1;
       throw new Error("socket hang up");
     }
-    if (call.path === "/v2/orders" && call.method === "GET") return ok(stops > 0 ? [pendingStop(4)] : []);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok(stops > 0 ? [pendingStop(4, { stop_price: "110" })] : []);
     return undefined;
   });
   const report = await runLiveSession(book.exchange, intent({ entriesAllowed: false, heldSymbol: "BTCUSD", heldStopUsd: 110 }));
@@ -473,7 +473,7 @@ test("worker restart and an expired trial keep managing an open short and do not
     if (call.body?.stop_order_type === "stop_loss_order") return ok({ id: 8 });
     if (call.path === "/v2/orders" && call.method === "GET") {
       const placed = restart.calls.some((item) => item.body?.stop_order_type === "stop_loss_order");
-      return ok(placed ? [pendingStop(4)] : []);
+      return ok(placed ? [pendingStop(4, { stop_price: "110" })] : []);
     }
     return undefined;
   });
