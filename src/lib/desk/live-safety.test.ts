@@ -41,7 +41,9 @@ const shortRow = {
   realized_funding: "0",
 };
 
-function pendingStop(size: number, productId = 27) {
+function pendingStop(size: number, productIdOrPatch: number | Record<string, unknown> = 27) {
+  const patch = typeof productIdOrPatch === "number" ? {} : productIdOrPatch;
+  const productId = typeof productIdOrPatch === "number" ? productIdOrPatch : 27;
   return {
     id: 1,
     product_id: productId,
@@ -53,6 +55,7 @@ function pendingStop(size: number, productId = 27) {
     side: "buy",
     size,
     state: "pending",
+    ...patch,
   };
 }
 
