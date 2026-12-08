@@ -7,6 +7,7 @@ import type { TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { DELTA_INDIA_INR_PER_USD } from "./live/fx.ts";
 import { readMarginedBook, readOrderBook, stopCoversPosition } from "./live/reconcile.ts";
+import { stableStopClientId } from "./live/orders.ts";
 import { KILL_ATTEMPTS, KILL_BOOK_UNREADABLE, TRIAL_LOSS_BOOK_UNREADABLE, TRIAL_LOSS_CONFIRMED_FLAT, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { beginLiveExecution, endLiveExecution, liveExecutionInFlight, withLiveLock } from "./live/lock.ts";
 import { TRIAL_LOSS_CAP_INR, enforcedTradeLossCapInr, liveLeverage, liveRiskSnapshot, measureDailyLoss, sizeIsolatedShort } from "./live/size.ts";
@@ -44,8 +45,10 @@ function pendingStop(size: number, productId = 27) {
   return {
     id: 1,
     product_id: productId,
-    client_order_id: "stop",
+    client_order_id: stableStopClientId("current", productId, 1),
     stop_order_type: "stop_loss_order",
+    stop_price: "11",
+    stop_trigger_method: "mark_price",
     reduce_only: "true",
     side: "buy",
     size,
@@ -88,6 +91,7 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     maxQty: null,
     riskApproved: true,
     riskApprovedQty: 10_000,
+    shortGeneration: 1,
     ...patch,
   };
 }
