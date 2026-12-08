@@ -431,6 +431,9 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     openPnlInr: marked.value,
   });
   walletLossInr = loss.measured ? loss.lossInr : null;
+  const openLossAloneBreached = cashflowError != null && marked.value != null &&
+    Math.max(0, -marked.value) >= TRIAL_LOSS_CAP_INR - 1e-9;
+  const trialLossBreached = (loss.measured && loss.breached) || openLossAloneBreached;
   if (cashflowError) bookAlert = cashflowError;
   else if (marked.alert) bookAlert = marked.alert;
   else if (loss.measured && loss.breached) {
@@ -451,7 +454,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
         positionConfirmed: Boolean(open),
       });
     }
-    if (loss.measured && loss.breached && open) {
+    if (trialLossBreached && open) {
       const phrase = orderBook != null && orderBook.ok && orderBook.truncated ? TRIAL_LOSS_BOOK_TRUNCATED : TRIAL_LOSS_BOOK_UNREADABLE;
       return report({
         status: "unprotected",
@@ -802,10 +805,15 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     );
   }
 
-  if (loss.measured && loss.breached) {
+  if (trialLossBreached) {
     const open = positions.filter((position) => position.size !== 0);
     if (open.length > 0) {
-      return flattenOpen(open, TRIAL_LOSS_CONFIRMED_FLAT);
+      return flattenOpen(
+        open,
+        openLossAloneBreached
+          ? "Open-position mark loss alone reached the fixed 500 INR trial cap. Reduce-only closure was confirmed flat."
+          : TRIAL_LOSS_CONFIRMED_FLAT,
+      );
     }
   }
 
