@@ -583,7 +583,8 @@ test("market data failure still reconciles an open position and does not enter",
   }
   assert.equal(calls.some((call) => call.path === "/v2/positions/margined"), true);
   assert.equal(calls.some((call) => call.method === "POST"), false);
-  assert.equal(saved.payload?.status, "protected");
+  assert.equal(saved.payload?.status, "unprotected");
+  assert.match(String(saved.payload?.error ?? ""), /Stop was not confirmed|No valid stop/i);
   assert.equal(saved.payload?.marketDataOk, false);
   assert.equal(resolveConfig({ LIVE_TRADING_ENABLED: "true" }).liveTradingEnabled, false);
 });
