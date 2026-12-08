@@ -17,7 +17,7 @@ export const DAILY_LOSS_FRACTION = 0.03;
  * unreadable book sends no close, so the loss can exceed this figure.
  */
 export const TRIAL_LOSS_CAP_INR = 500;
-export const LIVE_LEVERAGE_CAP = 2;
+export const LIVE_LEVERAGE_CAP = 5;
 
 function fractionOk(value: number): boolean {
   return Number.isFinite(value) && value > 0 && value <= 1;
@@ -65,7 +65,7 @@ export function marginBudget(availableInr: number): number {
 
 /**
  * Live leverage never follows the product's advertised default (often 100–200).
- * The hard ceiling is 2. LIVE_MAX_LEVERAGE can only lower it.
+ * The hard ceiling is 5. The configured default is 3; LIVE_MAX_LEVERAGE can only lower it.
  */
 export function liveLeverage(input: { configuredCap: number; exchangeCap: number }): number {
   const configured = Number.isFinite(input.configuredCap) ? Math.floor(input.configuredCap) : LIVE_LEVERAGE_CAP;
@@ -82,7 +82,7 @@ export type SizeResult = {
   feesInr: number;
   fundingInr: number;
   reserveInr: number;
-  /** Price gap to the stop, plus both-side fees, plus adverse funding. Smaller than margin at 2x. */
+  /** Price gap to the stop, plus both-side fees, plus adverse funding. Smaller than margin at the selected leverage. */
   priceRiskInr: number;
   plannedLossInr: number;
 };
