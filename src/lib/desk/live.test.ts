@@ -339,6 +339,30 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
   assert.equal(stopCoversPosition(currentStop, expectedPosition, expectedStop), true);
 });
 
+test("open loss still triggers the fixed cap when external cashflows make wallet drawdown unmeasurable", async () => {
+  let exposureReads = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "deposit", amount: "5000" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined") return [{ ...shortRow, mark_price: "102" }];
+    if (call.path === "/v2/orders") return [pendingStop(4)];
+    if (call.path === "/v2/positions") {
+      exposureReads += 1;
+      return exposureReads > 1
+        ? { size: 0, product_id: 27, product_symbol: "BTCUSD" }
+        : { size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100", mark_price: "102" };
+    }
+    if (call.method === "POST") return { id: 91, size: 4, unfilled_size: 0, state: "filled" };
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent());
+  assert.equal(report.status, "flattened");
+  assert.match(report.error ?? "", /mark loss alone reached the fixed 500 INR trial cap/);
+  assert.equal(book.calls.some((call) => call.body?.reduce_only === "true"), true);
+  assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
+});
+
 test("live management refreshes position size, entry and mark before measuring risk", async () => {
   const fresh = scripted((call) => {
     if (call.path === "/v2/positions/margined") return [shortRow];
