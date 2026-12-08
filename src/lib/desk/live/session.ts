@@ -392,13 +392,25 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   }
   const orders = orderBook.orders;
   const entryId = intent.symbol ? clientOrderId(intent.trialId, intent.symbol, intent.cycleBucket, "entry") : null;
-  const state = reconcile({ positions, orders, entryClientId: entryId });
-
   const stopHint = (position: ExchangePosition): number | null => {
     if (intent.symbol === position.symbol && intent.stopUsd && intent.stopUsd > 0) return intent.stopUsd;
     if (intent.heldSymbol === position.symbol && intent.heldStopUsd && intent.heldStopUsd > 0) return intent.heldStopUsd;
     return null;
   };
+  const expectedStopFor = (position: ExchangePosition): { clientOrderId: string; stopPrice: number } | null => {
+    const stopPrice = stopHint(position);
+    if (stopPrice == null) return null;
+    const clientOrderId = intent.shortGeneration != null && intent.shortGeneration > 0
+      ? stableStopClientId(intent.trialId, position.productId, intent.shortGeneration)
+      : clientOrderIdForPosition(position);
+    return { clientOrderId, stopPrice };
+  };
+  const state = reconcile({
+    positions,
+    orders,
+    entryClientId: entryId,
+    expectedStop: positions.length === 1 ? expectedStopFor(positions[0]) : null,
+  });
 
   const readBook = async (): Promise<{ ok: true; truncated: boolean; orders: RestingOrder[] } | { ok: false; truncated: false; orders: [] }> => {
     try {
@@ -453,10 +465,12 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     }
   };
 
+  const clientOrderIdForPosition = (position: { productId: number; symbol: string }): string =>
+    clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
   const stopClientId = (position: { productId: number; symbol: string }): string =>
     intent.shortGeneration != null && intent.shortGeneration > 0
       ? stableStopClientId(intent.trialId, position.productId, intent.shortGeneration)
-      : clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
+      : clientOrderIdForPosition(position);
 
   /**
    * Reduce-only limit IOC. Not a market order and not a liquidation.
@@ -556,16 +570,16 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       book: { ok: true; truncated: boolean; orders: RestingOrder[] } | { ok: false; truncated: false; orders: [] },
     ): book is { ok: true; truncated: false; orders: RestingOrder[] } => book.ok && !book.truncated;
     const first = await readBook();
-    if (readable(first) && first.orders.some((order) => stopCoversPosition(order, position))) return "covered";
+    if (readable(first) && first.orders.some((order) => stopCoversPosition(order, position, { clientOrderId: stopClientId(position), stopPrice: stopHint(position) ?? Number.NaN }))) return "covered";
     const stopId = stopClientId(position);
     try {
       const parsed = parseOrder(await call({ method: "GET", path: `/v2/orders/client_order_id/${stopId}` }));
-      if (parsed && stopCoversPosition(parsed, position)) return "covered";
+      if (parsed && stopCoversPosition(parsed, position, { clientOrderId: stopId, stopPrice: stopHint(position) ?? Number.NaN })) return "covered";
     } catch {
       // A failed lookup does not prove the stop is absent.
     }
     const second = await readBook();
-    if (readable(second) && second.orders.some((order) => stopCoversPosition(order, position))) return "covered";
+    if (readable(second) && second.orders.some((order) => stopCoversPosition(order, position, { clientOrderId: stopClientId(position), stopPrice: stopHint(position) ?? Number.NaN }))) return "covered";
     // One unknown or truncated book read preserves uncertainty, even if the other list is empty.
     if (!readable(first) || !readable(second)) return "unknown";
     return "absent";
