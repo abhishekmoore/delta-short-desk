@@ -67,6 +67,9 @@ export async function maybeRunLive(
   const cap = num(process.env.LIVE_MAX_LEVERAGE) || 2;
   const specs = marketOk ? indexSpecs(products, cap) : new Map();
   const proposal = input.view.proposal;
+  const last = await loadAudit("live-pass").catch(() => null);
+  const heldSymbol = typeof last?.payload.positionSymbol === "string" ? last.payload.positionSymbol : null;
+  const heldStop = num(last?.payload.stopUsd);
   const symbol = proposal?.symbol ?? null;
   const spec = symbol ? specs.get(symbol) : undefined;
   const ticker = symbol ? bySymbol.get(symbol) : undefined;
@@ -81,9 +84,6 @@ export async function maybeRunLive(
     proposalReady,
     riskApproved: approved && proposal?.action === "ENTER_SHORT",
   });
-  const last = await loadAudit("live-pass").catch(() => null);
-  const heldSymbol = typeof last?.payload.positionSymbol === "string" ? last.payload.positionSymbol : null;
-  const heldStop = num(last?.payload.stopUsd);
   const feeBps = proposal?.feeBps ?? feeBpsFromSpec(spec, 5);
   const intent: LiveIntent = {
     apiBase: INDIA_API_ORIGIN,
@@ -103,7 +103,7 @@ export async function maybeRunLive(
       ? heldSpec?.tickSize && heldSpec.tickSize > 0 ? heldSpec.tickSize : null
       : spec?.tickSize && spec.tickSize > 0 ? spec.tickSize : null,
     symbol: marketOk ? symbol : heldSymbol,
-    productId: spec?.productId ?? null,
+    productId: heldSymbol ? heldSpec?.productId ?? null : spec?.productId ?? null,
     settlingAsset: spec?.settlingAsset ?? "",
     quotingAsset: spec?.quotingAsset ?? "",
     contractType: spec?.contractType ?? "",
