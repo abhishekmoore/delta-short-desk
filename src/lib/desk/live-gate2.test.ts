@@ -657,7 +657,7 @@ test("an unsafe directory or a replaced lock does not resume management", async 
   await rm(replaced, { recursive: true, force: true });
 });
 
-test("a database outage restores the bound stop at the fresh size and does not enter or flatten", async () => {
+test("database outage refuses to invent a contract tick size for a missing stop", async () => {
   const dir = await tempState();
   const previous = process.env.SHORTLINE_STATE_DIR;
   process.env.SHORTLINE_STATE_DIR = dir;
