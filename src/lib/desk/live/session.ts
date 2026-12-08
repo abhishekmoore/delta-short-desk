@@ -486,6 +486,8 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     let remaining: number | null = position.size;
     let entry = position.entryPrice;
     let mark = position.markPrice;
+    // Exit limits must be aligned to the held contract's own tick size.
+    if (intent.tickSize == null || !(intent.tickSize > 0)) return { state: "open", remaining };
     for (let attempt = 1; attempt <= KILL_ATTEMPTS; attempt += 1) {
       const seen = await readExposure(position.productId);
       if (seen === "unknown") return { state: "open", remaining };
@@ -591,6 +593,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     position: ExchangePosition,
     stopUsd: number,
   ): Promise<"covered" | "absent" | "unknown"> => {
+    if (intent.tickSize == null || !(intent.tickSize > 0)) return "unknown";
     const stopId = stopClientId(position);
     if (!(await allowPost("stop", stopId, position.productId, position.symbol, 0))) return "unknown";
     try {
