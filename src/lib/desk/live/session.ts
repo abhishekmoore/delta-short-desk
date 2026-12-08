@@ -13,7 +13,7 @@ import {
   type RestingOrder,
 } from "./reconcile.ts";
 import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
-import { DAILY_LOSS_FRACTION, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
+import { DAILY_LOSS_FRACTION, TRIAL_LOSS_CAP_INR, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
 import { selectInrFuturesWallet, type FuturesWallet } from "./wallet.ts";
@@ -767,7 +767,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   if (loss.breached) {
     return report({
       status: "daily-loss",
-      error: `Daily loss ${loss.lossInr.toFixed(2)} INR has reached 3% of the available balance captured at arm time.`,
+      error: `Trial loss ${loss.lossInr.toFixed(2)} INR has reached the fixed ${TRIAL_LOSS_CAP_INR} INR cap. No new entry.`,
       walletAvailableInr: availableInr,
       marginMode,
     });
@@ -794,6 +794,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     minQty: intent.minQty,
     maxQty: intent.maxQty,
     riskApprovedQty: intent.riskApprovedQty,
+    remainingTrialInr: TRIAL_LOSS_CAP_INR - loss.lossInr,
   });
   if ("error" in sized) {
     return report({ status: "blocked", error: sized.error, walletAvailableInr: availableInr, marginMode });

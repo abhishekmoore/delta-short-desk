@@ -6,11 +6,17 @@ export const MARGIN_FRACTION = 0.05;
 /** Leave at least this much of available INR untouched. */
 export const RESERVE_FRACTION = 0.2;
 /**
- * Cumulative loss for the armed hour, as a fraction of available INR captured at arm.
- * A breach blocks new entries and starts the existing reduce-only exit.
- * It does not treat an order acknowledgement as a flat position.
+ * Open-mark alert only. Not the trial loss cap.
+ * The trial cap is the fixed TRIAL_LOSS_CAP_INR below.
  */
 export const DAILY_LOSS_FRACTION = 0.03;
+/**
+ * Cumulative loss for the armed hour, in INR, independent of wallet size.
+ * Reaching it blocks new entries and starts the existing reduce-only exit.
+ * It is not a guarantee. A stop can gap, a close can be rejected, and an
+ * unreadable book sends no close, so the loss can exceed this figure.
+ */
+export const TRIAL_LOSS_CAP_INR = 500;
 export const LIVE_LEVERAGE_CAP = 2;
 
 function fractionOk(value: number): boolean {
@@ -28,7 +34,7 @@ export function enforcedTradeLossCapInr(
   tradeLossFraction = DEFAULT_CONFIG.maxRiskFrac,
 ): number | null {
   if (!Number.isFinite(DELTA_INDIA_INR_PER_USD) || !(DELTA_INDIA_INR_PER_USD > 0)) return null;
-  if (!fractionOk(tradeLossFraction) || !fractionOk(DAILY_LOSS_FRACTION)) return null;
+  if (!fractionOk(tradeLossFraction)) return null;
   if (!Number.isFinite(armedAvailableInr) || !(armedAvailableInr > 0)) return null;
   return armedAvailableInr * tradeLossFraction;
 }
@@ -43,13 +49,13 @@ export function liveRiskSnapshot(input: {
   if (available == null || !(available > 0) || cap == null) {
     return { error: "Trade loss limit cannot be enforced. Nothing was sent." };
   }
-  if (!fractionOk(DAILY_LOSS_FRACTION)) {
+  if (!Number.isFinite(TRIAL_LOSS_CAP_INR) || !(TRIAL_LOSS_CAP_INR > 0)) {
     return { error: "Trial loss limit is missing or invalid. Nothing was sent." };
   }
   if (input.totalInr == null || !Number.isFinite(input.totalInr) || !(input.totalInr > 0)) {
     return { error: "Trial loss limit cannot be enforced. Armed wallet total INR is missing. Nothing was sent." };
   }
-  return { tradeLossCapInr: cap, trialLossCapInr: available * DAILY_LOSS_FRACTION };
+  return { tradeLossCapInr: cap, trialLossCapInr: TRIAL_LOSS_CAP_INR };
 }
 
 export function marginBudget(availableInr: number): number {
@@ -98,9 +104,18 @@ export function sizeIsolatedShort(input: {
   minQty: number;
   maxQty: number | null;
   riskApprovedQty: number;
+  /** INR still inside the fixed trial cap. The per-trade cap cannot exceed this. */
+  remainingTrialInr: number;
 }): SizeResult | { error: string } {
-  const lossCapInr = enforcedTradeLossCapInr(input.armedAvailableInr);
-  if (lossCapInr == null) return { error: "Trade loss limit cannot be enforced. No order was sent." };
+  const tradeCapInr = enforcedTradeLossCapInr(input.armedAvailableInr);
+  if (tradeCapInr == null) return { error: "Trade loss limit cannot be enforced. No order was sent." };
+  if (!Number.isFinite(input.remainingTrialInr) || input.remainingTrialInr < 0) {
+    return { error: "Remaining trial risk budget cannot be measured. No order was sent." };
+  }
+  if (!(input.remainingTrialInr > 0)) {
+    return { error: "Trial loss budget is exhausted. No order was sent." };
+  }
+  const lossCapInr = Math.min(tradeCapInr, input.remainingTrialInr);
   if (!(input.availableInr > 0)) return { error: "Available INR balance is zero." };
   if (!(input.entryUsd > 0) || !(input.contractValue > 0)) {
     return { error: "Missing price or contract value." };
@@ -122,7 +137,12 @@ export function sizeIsolatedShort(input: {
   const rawQty = Math.floor(notionalInr / inrPerContract);
   const marginQty = Math.min(rawQty, Math.floor(input.riskApprovedQty), input.maxQty ?? rawQty);
   if (lossQty < input.minQty) {
-    return { error: "One contract would exceed the INR planned-loss cap. No order was sent." };
+    return {
+      error:
+        input.remainingTrialInr < tradeCapInr
+          ? "One contract would exceed the remaining trial budget. No order was sent."
+          : "One contract would exceed the INR planned-loss cap. No order was sent.",
+    };
   }
   if (marginQty < input.minQty) {
     return { error: "5% isolated margin cannot fund the minimum order without exceeding the cap." };
@@ -186,7 +206,7 @@ export function measureDailyLoss(input: {
   if (!(input.armedAvailableInr > 0)) {
     return {
       measured: false,
-      reason: "Armed available INR is missing. New entries stay off until the 3% loss limit can be measured.",
+      reason: "Armed available INR is missing. New entries stay off until the trial loss limit can be measured.",
     };
   }
   if (input.armedTotalInr == null || !(input.armedTotalInr > 0) || input.currentTotalInr == null || !Number.isFinite(input.currentTotalInr) || input.currentTotalInr < 0) {
@@ -195,7 +215,7 @@ export function measureDailyLoss(input: {
       reason: "Wallet total INR was not captured at arm time or now. Position pnl fields are not used. New entries stay off.",
     };
   }
-  const limitInr = input.armedAvailableInr * DAILY_LOSS_FRACTION;
+  const limitInr = TRIAL_LOSS_CAP_INR;
   const lossInr = Math.max(0, input.armedTotalInr - input.currentTotalInr);
   return { measured: true, breached: lossInr >= limitInr - 1e-9, lossInr, limitInr, source: "inr-wallet-total" };
 }

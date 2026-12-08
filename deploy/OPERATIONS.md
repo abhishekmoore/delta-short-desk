@@ -52,7 +52,7 @@ The desk button **Check account** sends authenticated GETs only: wallet, `GET /v
 
 The platform rate is fixed at 1 USD = 85 INR. An INR wallet row is used as rupees. A USD-only row is multiplied by 85. The two are not added.
 
-The 3% daily-loss gate compares the INR wallet `balance` captured at arm time with the current INR wallet `balance`. Position `realized_pnl` and `unrealized_pnl` are not used, because the position schema does not state their unit. If the wallet total was not stored at arm time, new entries stay off. An open short can also raise an alert from the vanilla formula `signed size * contract value * (mark - entry) * 85` when mark and contract value are present. That alert does not force-close, and a missing mark is reported as unmeasured instead of being filled in from the API pnl fields.
+The trial gate is a fixed ₹500 drop in the INR wallet `balance` captured at arm time. It does not scale with wallet size and it is not 3% of the wallet. Reaching ₹500 blocks new entries and starts the existing reduce-only exit. That exit is not assumed to succeed. A stop can gap, a reduce-only close can be rejected, and an unreadable or truncated order book sends no close, so the loss can exceed ₹500. Position `realized_pnl` and `unrealized_pnl` are not used, because the position schema does not state their unit. If the wallet total was not stored at arm time, new entries stay off. An open short can also raise an alert from the vanilla formula `signed size * contract value * (mark - entry) * 85` when mark and contract value are present. That alert uses 3% of armed available INR. It does not force-close, and a missing mark is reported as unmeasured instead of being filled in from the API pnl fields.
 
 ## systemd
 

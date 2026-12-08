@@ -9,7 +9,7 @@ import { DELTA_INDIA_INR_PER_USD } from "./live/fx.ts";
 import { readMarginedBook, readOrderBook, stopCoversPosition } from "./live/reconcile.ts";
 import { KILL_ATTEMPTS, KILL_BOOK_UNREADABLE, TRIAL_LOSS_BOOK_UNREADABLE, TRIAL_LOSS_CONFIRMED_FLAT, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { beginLiveExecution, endLiveExecution, liveExecutionInFlight, withLiveLock } from "./live/lock.ts";
-import { enforcedTradeLossCapInr, liveLeverage, liveRiskSnapshot, sizeIsolatedShort } from "./live/size.ts";
+import { TRIAL_LOSS_CAP_INR, enforcedTradeLossCapInr, liveLeverage, liveRiskSnapshot, measureDailyLoss, sizeIsolatedShort } from "./live/size.ts";
 import {
   closeAlreadyWorking,
   coverLimitPrice,
@@ -586,6 +586,7 @@ test("risk caps stay short-only, 2x, 5% isolated, and contract value is not assu
   const unit = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 100_000,
+    remainingTrialInr: 10_000,
     leverage: 2,
     entryUsd: 100,
     stopUsd: 101,
@@ -599,6 +600,7 @@ test("risk caps stay short-only, 2x, 5% isolated, and contract value is not assu
   const fraction = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 100_000,
+    remainingTrialInr: 10_000,
     leverage: 2,
     entryUsd: 100,
     stopUsd: 101,
@@ -623,15 +625,38 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   assert.ok(!("error" in snapshot));
   if ("error" in snapshot) return;
   assert.equal(snapshot.tradeLossCapInr, 1_200);
-  assert.equal(snapshot.trialLossCapInr, 3_000);
+  assert.equal(snapshot.trialLossCapInr, 500);
+  assert.equal(TRIAL_LOSS_CAP_INR, 500);
   assert.equal(enforcedTradeLossCapInr(100_000), 1_200);
   assert.equal(enforcedTradeLossCapInr(100_000, Number.NaN), null);
   assert.equal("error" in liveRiskSnapshot({ availableInr: 100_000, totalInr: null }), true);
   assert.equal("error" in liveRiskSnapshot({ availableInr: null, totalInr: 100_000 }), true);
+  const huge = liveRiskSnapshot({ availableInr: 5_000_000, totalInr: 5_000_000 });
+  assert.ok(!("error" in huge));
+  if ("error" in huge) return;
+  assert.equal(huge.tradeLossCapInr, 60_000);
+  assert.equal(huge.trialLossCapInr, 500);
+  const underCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_501 });
+  const atCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_500 });
+  const overCap = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 99_499 });
+  assert.equal(underCap.measured, true);
+  assert.equal(atCap.measured, true);
+  assert.equal(overCap.measured, true);
+  if (!underCap.measured || !atCap.measured || !overCap.measured) return;
+  assert.equal(underCap.lossInr, 499);
+  assert.equal(underCap.limitInr, 500);
+  assert.equal(underCap.breached, false);
+  assert.equal(atCap.lossInr, 500);
+  assert.equal(atCap.limitInr, 500);
+  assert.equal(atCap.breached, true);
+  assert.equal(overCap.lossInr, 501);
+  assert.equal(overCap.limitInr, 500);
+  assert.equal(overCap.breached, true);
 
   const tight = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 10_000,
+    remainingTrialInr: 10_000,
     leverage: 2,
     entryUsd: 10,
     stopUsd: 11,
@@ -645,6 +670,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   const loose = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 100_000,
+    remainingTrialInr: 500,
     leverage: 2,
     entryUsd: 10,
     stopUsd: 11,
@@ -659,13 +685,33 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   if ("error" in tight || "error" in loose) return;
   assert.equal(tight.leverage, 2);
   assert.equal(tight.qty, 1);
+  assert.equal(loose.qty, 5);
   assert.ok(loose.qty > tight.qty);
   assert.ok(tight.plannedLossInr <= 10_000 * 0.012 + 1e-6);
-  assert.ok(loose.plannedLossInr <= 100_000 * 0.012 + 1e-6);
+  assert.ok(loose.plannedLossInr <= 500 + 1e-6);
+
+  const remainder = sizeIsolatedShort({
+    availableInr: 100_000,
+    armedAvailableInr: 100_000,
+    remainingTrialInr: 1,
+    leverage: 2,
+    entryUsd: 10,
+    stopUsd: 11,
+    contractValue: 1,
+    feeRate: 0.0005,
+    fundingRate: 0.0001,
+    minQty: 1,
+    maxQty: null,
+    riskApprovedQty: 10_000,
+  });
+  assert.equal("error" in remainder, true);
+  if (!("error" in remainder)) return;
+  assert.match(remainder.error, /remaining trial budget/);
 
   const oneTooMuch = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 1_000,
+    remainingTrialInr: 500,
     leverage: 2,
     entryUsd: 10,
     stopUsd: 11,
@@ -683,6 +729,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   const missing = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 0,
+    remainingTrialInr: 500,
     leverage: 2,
     entryUsd: 10,
     stopUsd: 11,
@@ -1334,6 +1381,90 @@ test("a trial loss at the armed INR limit flattens only after the position read 
   assert.equal(held.error, TRIAL_LOSS_BOOK_UNREADABLE);
   assert.equal(held.positionSize, -4);
   assert.equal(blind.calls.some((call) => call.method === "POST"), false);
+});
+
+test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async () => {
+  const walletAt = (balance: string) => ({ ...walletRow, balance, available_balance: "100000" });
+  const armed = { armedAvailableInr: 100_000, armedTotalInr: 100_000, kill: false };
+
+  const held = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletAt("99501")]);
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    return undefined;
+  });
+  const kept = await runLiveSession(held.exchange, intent({ ...armed, entriesAllowed: true }));
+  assert.equal(kept.status, "protected");
+  assert.equal(kept.positionSize, -4);
+  assert.equal(kept.walletLossInr, 499);
+  assert.equal(kept.alert, null);
+  assert.equal(held.calls.some((call) => call.method === "POST"), false);
+
+  const flat499 = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([walletAt("99501")]);
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    return undefined;
+  });
+  const blocked = await runLiveSession(flat499.exchange, intent(armed));
+  assert.equal(blocked.status, "blocked");
+  assert.match(blocked.error ?? "", /One contract would exceed the remaining trial budget/);
+  assert.equal(flat499.calls.some((call) => call.method === "POST"), false);
+  assert.equal(flat499.calls.some((call) => call.body?.side === "sell"), false);
+
+  const flatAt = async (balance: string) => {
+    const book = scripted((call) => {
+      if (call.path === "/v2/wallet/balances") return ok([walletAt(balance)]);
+      if (call.path === "/v2/positions/margined") return ok([]);
+      if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+      return undefined;
+    });
+    const report = await runLiveSession(book.exchange, intent({ ...armed, entriesAllowed: true }));
+    assert.equal(report.status, "daily-loss");
+    assert.match(report.error ?? "", /fixed 500 INR cap/);
+    assert.match(report.alert ?? "", /limit 500\.00/);
+    assert.equal(book.calls.some((call) => call.method === "POST"), false);
+  };
+  await flatAt("99500");
+  await flatAt("99499");
+
+  const openAt = async (balance: string, confirmFlat: boolean) => {
+    let reads = 0;
+    const book = scripted((call) => {
+      if (call.path === "/v2/wallet/balances") return ok([walletAt(balance)]);
+      if (call.path === "/v2/positions/margined") return ok([shortRow]);
+      if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+      if (call.path === "/v2/positions") {
+        reads += 1;
+        const size = confirmFlat && reads > 1 ? 0 : -4;
+        return ok({ size, product_id: 27, product_symbol: "BTCUSD", entry_price: "100", mark_price: "101" });
+      }
+      if (call.method === "POST") return ok({ id: 9, size: 4, unfilled_size: 0, state: "filled" });
+      return undefined;
+    });
+    const report = await runLiveSession(book.exchange, intent(armed));
+    const close = book.calls.find((call) => call.method === "POST" && call.body?.time_in_force === "ioc");
+    assert.equal(close?.body?.reduce_only, "true");
+    assert.equal(close?.body?.side, "buy");
+    assert.notEqual(close?.body?.order_type, "market_order");
+    assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
+    if (confirmFlat) {
+      assert.equal(report.status, "flattened");
+      assert.equal(report.position, null);
+      assert.equal(report.positionSize, 0);
+      assert.equal(report.error, TRIAL_LOSS_CONFIRMED_FLAT);
+    } else {
+      assert.equal(report.status, "unprotected");
+      assert.notEqual(report.status, "flattened");
+      assert.equal(report.positionSize, -4);
+      assert.equal(book.calls.filter((call) => call.method === "POST" && call.body?.time_in_force === "ioc").length, KILL_ATTEMPTS);
+    }
+    return report;
+  };
+  await openAt("99500", true);
+  await openAt("99500", false);
+  await openAt("99499", true);
+  await openAt("99499", false);
 });
 
 test("trial expiry blocks a new entry, keeps a protected short, and raises an alert", async () => {

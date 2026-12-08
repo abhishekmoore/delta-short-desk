@@ -10,7 +10,7 @@ import { probeAccount } from "./live/probe.ts";
 import { liveProductAllowed } from "./live/product.ts";
 import { reconcile, stopCoversPosition } from "./live/reconcile.ts";
 import { signaturePreimage, signDelta, redact } from "./live/sign.ts";
-import { liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
+import { TRIAL_LOSS_CAP_INR, liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
 import { marginModeFromSubaccounts } from "./live/margin.ts";
 import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { selectInrFuturesWallet } from "./live/wallet.ts";
@@ -183,6 +183,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     const sized = sizeIsolatedShort({
       availableInr: row.available,
       armedAvailableInr: row.available,
+      remainingTrialInr: 10_000,
       leverage: 2,
       entryUsd: 10,
       stopUsd: 11,
@@ -206,6 +207,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   const btc = sizeIsolatedShort({
     availableInr: 10_000,
     armedAvailableInr: 10_000,
+    remainingTrialInr: 10_000,
     leverage: 2,
     entryUsd: 100_000,
     stopUsd: 102_000,
@@ -218,8 +220,13 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   });
   assert.equal("error" in btc, true);
   const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000 });
+  assert.equal(TRIAL_LOSS_CAP_INR, 500);
   assert.equal(dropped.measured, true);
-  if (dropped.measured) assert.equal(dropped.breached, true);
+  if (dropped.measured) {
+    assert.equal(dropped.breached, true);
+    assert.equal(dropped.lossInr, 4_000);
+    assert.equal(dropped.limitInr, 500);
+  }
   const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000 });
   assert.equal(unchanged.measured, true);
   if (unchanged.measured) assert.equal(unchanged.breached, false);

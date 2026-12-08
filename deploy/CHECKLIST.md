@@ -10,7 +10,7 @@ One process only. The systemd unit runs the Node server. That process serves the
 2. Create an API key on that same account. Enable read and trade only. Do not enable withdrawals.
 3. `GET /v2/profile` is rejected for API keys after 19 August 2026. The desk does not call it. It reads `GET /v2/sub_accounts` and accepts the row whose `id` equals the wallet `user_id` only when `margin_mode` is exactly `isolated`. If that row is missing, arming is refused.
 4. Flatten every position and cancel every resting order before arming. Arming is refused otherwise.
-5. Balances are INR. The platform USD rate is fixed at 85 and is not configurable. Position `realized_pnl` and `unrealized_pnl` do not state a unit in the API schema, so they are not the daily-loss input. The 3% limit is the drop in the INR wallet total captured at arm time. A new entry is refused when that total was not captured.
+5. Balances are INR. The platform USD rate is fixed at 85 and is not configurable. Position `realized_pnl` and `unrealized_pnl` do not state a unit in the API schema, so they are not the trial-loss input. The trial gate is a fixed ₹500 drop in the INR wallet total captured at arm time. It does not scale with wallet size. Reaching it blocks a new entry and starts the existing reduce-only exit. It is not a maximum loss: a stop can gap, a close can be rejected, and an unreadable book sends no close. A new entry is refused when that total was not captured. A separate open-mark alert at 3% of armed available INR does not force-close.
 
 ## 1. Host packages
 
