@@ -936,6 +936,10 @@ function goodProbe() {
     suitable: true,
     reason: "Flat isolated account. No order was sent.",
     marginMode: "isolated",
+    marginModeSource: "sub_account_api" as const,
+    identityVerified: true,
+    walletUserId: 42,
+    marginAccounts: [{ id: 42, isSubAccount: false, marginMode: "isolated", matchesWalletUserId: true }],
     positionCount: 0,
     orderCount: 0,
     walletAvailableInr: 1000,
@@ -944,7 +948,7 @@ function goodProbe() {
     leverage: null,
     product: null,
     host: "https://api.india.delta.exchange",
-    methodsUsed: ["GET /v2/wallet/balances"],
+    methodsUsed: ["GET /v2/wallet/balances", "GET /v2/users/trading_preferences", "GET /v2/sub_accounts"],
   };
 }
 
