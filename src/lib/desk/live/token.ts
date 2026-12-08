@@ -28,10 +28,18 @@ export type StopIntent = {
   shortGeneration: number;
   stopPriceUsd: number;
   source: "entry-intent" | "book-confirmed";
+  /** Set only for entry-intent. The entry client id that created this short. */
+  entryClientOrderId: string | null;
+  /** Set only for book-confirmed. The covering stop's client id. */
+  coveringClientOrderId: string | null;
   intentAt: number;
   boundConfirmedAt: number;
   boundSize: number;
 };
+
+export type StopProvenance =
+  | { source: "entry-intent"; stopPriceUsd: number; entryClientOrderId: string }
+  | { source: "book-confirmed"; stopPriceUsd: number; coveringClientOrderId: string };
 
 export type ManagementToken = {
   schemaVersion: 1;
@@ -50,6 +58,10 @@ export type ManagementToken = {
   shortGeneration: number;
   confirmedShortSize: number | null;
   confirmedAt: number | null;
+  /** Set only after a confirmed flat book. Unknown reads do not set this. */
+  flatAt: number | null;
+  /** Entry client id that opened the current generation. Null after a confirmed flat. */
+  openedByClientOrderId: string | null;
   stopIntent: StopIntent | null;
   inflight: InflightRecord | null;
   mode: "manage";
@@ -74,8 +86,14 @@ export function parseStopIntent(value: unknown): StopIntent | null {
   if (!finite(row.shortGeneration) || row.shortGeneration < 1) return null;
   if (!finite(row.stopPriceUsd) || row.stopPriceUsd <= 0) return null;
   if (row.source !== "entry-intent" && row.source !== "book-confirmed") return null;
-  if (!finite(row.intentAt) || !finite(row.boundConfirmedAt) || !finite(row.boundSize)) return null;
-  if (row.boundSize >= 0) return null;
+  const entryClientOrderId = row.entryClientOrderId == null ? null : text(row.entryClientOrderId, 64);
+  const coveringClientOrderId = row.coveringClientOrderId == null ? null : text(row.coveringClientOrderId, 64);
+  if (row.entryClientOrderId != null && !entryClientOrderId) return null;
+  if (row.coveringClientOrderId != null && !coveringClientOrderId) return null;
+  if (row.source === "entry-intent" && (!entryClientOrderId || coveringClientOrderId)) return null;
+  if (row.source === "book-confirmed" && (!coveringClientOrderId || entryClientOrderId)) return null;
+  if (!finite(row.intentAt) || row.intentAt <= 0 || !finite(row.boundConfirmedAt) || row.boundConfirmedAt <= 0) return null;
+  if (!finite(row.boundSize) || row.boundSize >= 0) return null;
   return {
     trialId,
     productId: row.productId,
@@ -83,6 +101,8 @@ export function parseStopIntent(value: unknown): StopIntent | null {
     shortGeneration: row.shortGeneration,
     stopPriceUsd: row.stopPriceUsd,
     source: row.source,
+    entryClientOrderId,
+    coveringClientOrderId,
     intentAt: row.intentAt,
     boundConfirmedAt: row.boundConfirmedAt,
     boundSize: row.boundSize,
@@ -136,6 +156,8 @@ export function parseManagementToken(value: unknown): ManagementToken | null {
   if (!finite(row.shortGeneration) || row.shortGeneration < 0) return null;
   if (row.confirmedShortSize != null && (!finite(row.confirmedShortSize) || row.confirmedShortSize >= 0)) return null;
   if (row.confirmedAt != null && !finite(row.confirmedAt)) return null;
+  if (row.flatAt != null && !finite(row.flatAt)) return null;
+  if (row.openedByClientOrderId != null && !text(row.openedByClientOrderId, 64)) return null;
   const stopIntent = row.stopIntent == null ? null : parseStopIntent(row.stopIntent);
   if (row.stopIntent != null && !stopIntent) return null;
   const inflight = row.inflight == null ? null : parseInflight(row.inflight);
@@ -157,6 +179,8 @@ export function parseManagementToken(value: unknown): ManagementToken | null {
     shortGeneration: row.shortGeneration,
     confirmedShortSize: finite(row.confirmedShortSize) ? row.confirmedShortSize : null,
     confirmedAt: finite(row.confirmedAt) ? row.confirmedAt : null,
+    flatAt: finite(row.flatAt) ? row.flatAt : null,
+    openedByClientOrderId: typeof row.openedByClientOrderId === "string" ? row.openedByClientOrderId : null,
     stopIntent,
     inflight,
     mode: "manage",
@@ -174,9 +198,16 @@ export function stopIntentBinds(
   if (token.productId == null || intent.productId !== token.productId || intent.productId !== fresh.productId) return false;
   if (token.productSymbol == null || intent.productSymbol !== token.productSymbol || intent.productSymbol !== fresh.symbol) return false;
   if (intent.shortGeneration !== token.shortGeneration || token.shortGeneration < 1) return false;
-  if (token.confirmedAt == null || intent.boundConfirmedAt !== token.confirmedAt) return false;
+  if (token.flatAt != null || token.confirmedAt == null || token.confirmedShortSize == null) return false;
+  if (intent.boundConfirmedAt !== token.confirmedAt) return false;
   if (!(intent.stopPriceUsd > 0) || !(fresh.size < 0)) return false;
-  if (intent.intentAt > now + 60_000) return false;
+  if (intent.intentAt <= 0 || intent.intentAt > now + 60_000) return false;
+  if (intent.source === "entry-intent") {
+    if (!intent.entryClientOrderId || intent.coveringClientOrderId) return false;
+    if (intent.entryClientOrderId !== token.openedByClientOrderId) return false;
+  } else if (!intent.coveringClientOrderId || intent.entryClientOrderId) {
+    return false;
+  }
   return true;
 }
 
@@ -213,40 +244,112 @@ export function applyTrial(
     shortGeneration: base?.shortGeneration ?? 0,
     confirmedShortSize: base?.confirmedShortSize ?? null,
     confirmedAt: base?.confirmedAt ?? null,
+    flatAt: base?.flatAt ?? null,
+    openedByClientOrderId: base?.openedByClientOrderId ?? null,
     stopIntent: base?.stopIntent ?? null,
     inflight: base?.inflight ?? null,
     mode: "manage",
   };
 }
 
-export function bindConfirmedShort(
+/** A confirmed flat book. Does not run on an unknown read. Drops the stop that belonged to the closed short. */
+export function markConfirmedFlat(token: ManagementToken, now: number): ManagementToken {
+  if (
+    token.flatAt != null &&
+    token.confirmedShortSize == null &&
+    token.confirmedAt == null &&
+    token.stopIntent == null &&
+    token.openedByClientOrderId == null
+  ) {
+    return token;
+  }
+  return {
+    ...token,
+    flatAt: now,
+    confirmedShortSize: null,
+    confirmedAt: null,
+    stopIntent: null,
+    openedByClientOrderId: null,
+  };
+}
+
+function intentFrom(
   token: ManagementToken,
   position: { productId: number; symbol: string; size: number },
+  generation: number,
+  confirmedAt: number,
   now: number,
-  stopPriceUsd: number | null,
-  source: StopIntent["source"] | null,
-): ManagementToken {
-  const generation = token.productId == null || token.productId === position.productId ? Math.max(token.shortGeneration, 1) : token.shortGeneration + 1;
-  const sameProduct = token.productId == null || token.productId === position.productId;
-  const confirmedAt = now;
-  let stopIntent = sameProduct ? token.stopIntent : null;
-  if (sameProduct && stopPriceUsd != null && stopPriceUsd > 0 && source && generation >= 1) {
-    stopIntent = {
+  provenance: StopProvenance,
+): StopIntent | null {
+  if (!(provenance.stopPriceUsd > 0)) return null;
+  if (provenance.source === "entry-intent") {
+    if (!provenance.entryClientOrderId) return null;
+    return {
       trialId: token.trialId,
       productId: position.productId,
       productSymbol: position.symbol,
       shortGeneration: generation,
-      stopPriceUsd,
-      source,
+      stopPriceUsd: provenance.stopPriceUsd,
+      source: "entry-intent",
+      entryClientOrderId: provenance.entryClientOrderId,
+      coveringClientOrderId: null,
       intentAt: now,
       boundConfirmedAt: confirmedAt,
       boundSize: position.size,
     };
-  } else if (stopIntent && (stopIntent.productId !== position.productId || stopIntent.shortGeneration !== generation)) {
-    stopIntent = null;
   }
-  if (stopIntent && stopIntent.shortGeneration === generation) {
-    stopIntent = { ...stopIntent, boundConfirmedAt: confirmedAt, boundSize: position.size };
+  if (!provenance.coveringClientOrderId) return null;
+  return {
+    trialId: token.trialId,
+    productId: position.productId,
+    productSymbol: position.symbol,
+    shortGeneration: generation,
+    stopPriceUsd: provenance.stopPriceUsd,
+    source: "book-confirmed",
+    entryClientOrderId: null,
+    coveringClientOrderId: provenance.coveringClientOrderId,
+    intentAt: now,
+    boundConfirmedAt: confirmedAt,
+    boundSize: position.size,
+  };
+}
+
+/**
+ * Same open short: keep the generation and the existing stop price.
+ * Confirmed flat, a new product, or no current short: increment generation and drop the previous stop.
+ * A new stop is stored only from the provenance passed for this call.
+ */
+export function bindConfirmedShort(
+  token: ManagementToken,
+  position: { productId: number; symbol: string; size: number },
+  now: number,
+  provenance: StopProvenance | null,
+): ManagementToken {
+  const sameOpenShort =
+    token.flatAt == null &&
+    token.productId === position.productId &&
+    token.productSymbol === position.symbol &&
+    token.shortGeneration >= 1 &&
+    token.confirmedShortSize != null &&
+    token.confirmedShortSize < 0;
+  const generation = sameOpenShort ? token.shortGeneration : token.shortGeneration + 1;
+  const confirmedAt = now;
+  const existing =
+    sameOpenShort && token.stopIntent && token.stopIntent.shortGeneration === generation && stopIntentBinds(token, token.stopIntent, position, now)
+      ? token.stopIntent
+      : null;
+  let stopIntent: StopIntent | null = null;
+  let openedBy = sameOpenShort ? token.openedByClientOrderId : null;
+  if (existing) {
+    stopIntent = { ...existing, boundConfirmedAt: confirmedAt, boundSize: position.size };
+  } else if (!sameOpenShort && provenance) {
+    stopIntent = intentFrom(token, position, generation, confirmedAt, now, provenance);
+    openedBy = provenance.source === "entry-intent" ? provenance.entryClientOrderId : null;
+  } else if (sameOpenShort && provenance?.source === "book-confirmed") {
+    stopIntent = intentFrom(token, position, generation, confirmedAt, now, provenance);
+  } else if (sameOpenShort && provenance?.source === "entry-intent" && token.stopIntent == null) {
+    stopIntent = intentFrom(token, position, generation, confirmedAt, now, provenance);
+    openedBy = provenance.entryClientOrderId;
   }
   return {
     ...token,
@@ -255,6 +358,8 @@ export function bindConfirmedShort(
     shortGeneration: generation,
     confirmedShortSize: position.size,
     confirmedAt,
+    flatAt: null,
+    openedByClientOrderId: openedBy,
     stopIntent,
   };
 }

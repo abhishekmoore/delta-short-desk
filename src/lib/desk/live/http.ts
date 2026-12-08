@@ -47,6 +47,7 @@ export function createDeltaExchange(input: {
           request.path === "/v2/profile" ||
           request.path.endsWith("/orders/leverage"))
       ) {
+        /* 404 is not proof the order is absent. Callers must treat this as unavailable. */
         return { result: null };
       }
       const text = await response.text();

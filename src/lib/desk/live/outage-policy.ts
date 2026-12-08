@@ -1,3 +1,4 @@
+import { parseStrictOrder } from "./reconcile.ts";
 import {
   ENTRY_OUTCOME_UNKNOWN,
   FLATTEN_OUTCOME_UNKNOWN,
@@ -6,6 +7,7 @@ import {
   KILL_FLATTEN_UNKNOWN,
   STOP_OUTCOME_UNKNOWN,
   stopIntentBinds,
+  type InflightRole,
   type ManagementToken,
 } from "./token.ts";
 
@@ -30,23 +32,51 @@ export type ManagementDecision = {
   manual: boolean;
 };
 
-export function classifyClientLookup(body: unknown, clientOrderId: string): LookupState {
-  if (body == null) return "not-found";
-  if (typeof body !== "object") return "unavailable";
+/**
+ * Client-order lookup. Null, `{ result: null }` (the HTTP client's 404 mapping),
+ * a missing result, success:false, a malformed order, or a mismatched id,
+ * product, or role is UNAVAILABLE. Those do not clear inflight.
+ *
+ * NOT_FOUND is only the explicit empty document:
+ * `{ success: true, result: { empty: true }, error: { code: "not_found" } }`
+ * with no order id and no product id. The live HTTP client does not emit that
+ * shape. A transport 404 stays unavailable on purpose.
+ */
+export function classifyClientLookup(
+  body: unknown,
+  expected: { clientOrderId: string; productId: number; role: InflightRole },
+): LookupState {
+  if (body == null || typeof body !== "object" || Array.isArray(body)) return "unavailable";
   const record = body as Record<string, unknown>;
-  const row = "result" in record ? record.result : body;
-  if (record.success === false) return "unavailable";
-  if (row == null) return "not-found";
-  if (typeof row !== "object" || Array.isArray(row)) return "unavailable";
-  const order = row as Record<string, unknown>;
-  const id = order.client_order_id == null ? "" : String(order.client_order_id);
-  if (id !== clientOrderId) return "unavailable";
-  const state = typeof order.state === "string" ? order.state.toLowerCase() : "";
+  if (record.success !== true) return "unavailable";
+  if (!("result" in record)) return "unavailable";
+  if (isExplicitNotFound(record)) return "not-found";
+  if (record.result == null || typeof record.result !== "object" || Array.isArray(record.result)) return "unavailable";
+  const order = parseStrictOrder(record.result);
+  if (!order || order.clientOrderId !== expected.clientOrderId || order.productId !== expected.productId) return "unavailable";
+  if (!roleMatches(order, expected.role)) return "unavailable";
+  const state = order.state.toLowerCase();
   if (state === "closed" || state === "cancelled" || state === "canceled" || state === "rejected" || state === "filled") {
     return "found-terminal";
   }
-  if (state.length > 0) return "found-open";
+  if (state === "open" || state === "pending") return "found-open";
   return "unavailable";
+}
+
+function isExplicitNotFound(record: Record<string, unknown>): boolean {
+  const error = record.error;
+  if (!error || typeof error !== "object" || Array.isArray(error)) return false;
+  if ((error as { code?: unknown }).code !== "not_found") return false;
+  const result = record.result;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const row = result as Record<string, unknown>;
+  return row.empty === true && !("id" in row) && !("client_order_id" in row) && !("product_id" in row);
+}
+
+function roleMatches(order: { side: string; reduceOnly: boolean; stopOrderType: string | null }, role: InflightRole): boolean {
+  if (role === "entry") return order.side === "sell" && !order.reduceOnly && order.stopOrderType == null;
+  if (role === "stop") return order.side === "buy" && order.reduceOnly && order.stopOrderType === "stop_loss_order";
+  return order.side === "buy" && order.reduceOnly && order.stopOrderType == null;
 }
 
 function none(partial: Partial<ManagementDecision> = {}): ManagementDecision {
@@ -112,10 +142,10 @@ export function decideManagement(input: {
   if (!position.isolated) {
     return none({ manual: true, phrase: "OPEN SHORT IS NOT ISOLATED. No order was sent." });
   }
-  if (token.productId != null && (token.productId !== position.productId || token.productSymbol !== position.symbol)) {
+  if (token.productId != null && token.flatAt == null && token.confirmedShortSize != null && (token.productId !== position.productId || token.productSymbol !== position.symbol)) {
     return none({ manual: true, phrase: "EXCHANGE PRODUCT DOES NOT MATCH THE MANAGEMENT TOKEN. No order was sent." });
   }
-  if (token.productId == null) {
+  if (token.productId == null || token.flatAt != null || token.confirmedShortSize == null || token.confirmedAt == null) {
     return none({ bindShort: true, manual: true, phrase: "SHORT CONFIRMED. Waiting for the next cycle before any order." });
   }
   if (killed) {

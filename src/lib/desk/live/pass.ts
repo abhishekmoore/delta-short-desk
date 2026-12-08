@@ -8,7 +8,7 @@ import { INDIA_API_ORIGIN } from "./product.ts";
 import { entryAllowed } from "./safety.ts";
 import { runLiveSession, type LiveExchange, type LiveIntent, type LiveReport } from "./session.ts";
 import { gateLivePost } from "./authority.ts";
-import { bindConfirmedShort } from "./token.ts";
+import { bindConfirmedShort, markConfirmedFlat, stopIntentBinds } from "./token.ts";
 import { managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./token-store.ts";
 
 function num(value: unknown): number {
@@ -129,7 +129,18 @@ export async function maybeRunLive(
     const token = await readManagementToken(dir);
     if (token && token.trialId === input.trial.id && token.releasedAt == null) {
       intent.shortGeneration = token.shortGeneration;
-      if (token.stopIntent && token.stopIntent.stopPriceUsd > 0 && token.stopIntent.productSymbol) {
+      if (
+        token.stopIntent &&
+        token.productId != null &&
+        token.productSymbol &&
+        token.confirmedShortSize != null &&
+        stopIntentBinds(
+          token,
+          token.stopIntent,
+          { productId: token.productId, symbol: token.productSymbol, size: token.confirmedShortSize },
+          input.now,
+        )
+      ) {
         intent.heldSymbol = token.stopIntent.productSymbol;
         intent.heldStopUsd = token.stopIntent.stopPriceUsd;
         if (intent.stopUsd == null) intent.stopUsd = token.stopIntent.stopPriceUsd;
@@ -139,21 +150,23 @@ export async function maybeRunLive(
   const openExchange = deps?.createExchange ?? createDeltaExchange;
   const exchange = openExchange({ apiBase: INDIA_API_ORIGIN, apiKey: key, apiSecret: secret });
   const result = await run(exchange, intent);
-  if (dir && managementLockHeld() && result.position && result.position.size < 0 && result.positionConfirmed !== false) {
+  if (dir && managementLockHeld() && result.positionConfirmed === true) {
     const token = await readManagementToken(dir);
     if (token && token.trialId === input.trial.id && token.releasedAt == null && token.inflight == null) {
-      const stop = token.stopIntent?.stopPriceUsd ?? result.stopUsd ?? intent.stopUsd;
-      const source = stop != null && stop > 0 ? ("entry-intent" as const) : null;
-      await writeManagementToken(
-        dir,
-        bindConfirmedShort(
-          token,
-          { productId: result.position.productId, symbol: result.position.symbol, size: result.position.size },
-          input.now,
-          source ? stop : null,
-          source,
-        ),
-      );
+      if (result.position && result.position.size < 0) {
+        await writeManagementToken(
+          dir,
+          bindConfirmedShort(
+            token,
+            { productId: result.position.productId, symbol: result.position.symbol, size: result.position.size },
+            input.now,
+            null,
+          ),
+        );
+      } else if (result.position == null || result.position.size === 0) {
+        const flat = markConfirmedFlat(token, input.now);
+        if (flat !== token) await writeManagementToken(dir, flat);
+      }
     }
   }
   await writeAudit("live-pass", {

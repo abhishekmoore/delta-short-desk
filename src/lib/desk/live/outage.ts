@@ -1,7 +1,7 @@
 import { gateOutagePost } from "./authority.ts";
 import { ORDER_LIST_QUERY, runLiveSession, type LiveExchange, type LiveIntent } from "./session.ts";
-import { readMarginedBook, readOrderBook, stopCoversPosition } from "./reconcile.ts";
-import { bindConfirmedShort, type ManagementToken } from "./token.ts";
+import { readMarginedBook, readOrderBook, parseStrictOrder, stopCoversPosition } from "./reconcile.ts";
+import { bindConfirmedShort, markConfirmedFlat, stopIntentBinds, type ManagementToken, type StopProvenance } from "./token.ts";
 import { decideManagement, classifyClientLookup, type OrderView, type PositionView } from "./outage-policy.ts";
 import { managementIntegrityOk, managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./token-store.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
@@ -95,7 +95,11 @@ export async function runOutageManagement(input: {
         method: "GET",
         path: `/v2/orders/client_order_id/${encodeURIComponent(token.inflight.clientOrderId)}`,
       });
-      lookup = classifyClientLookup(body, token.inflight.clientOrderId);
+      lookup = classifyClientLookup(body, {
+        clientOrderId: token.inflight.clientOrderId,
+        productId: token.inflight.productId,
+        role: token.inflight.role,
+      });
     } catch {
       lookup = "unavailable";
     }
@@ -115,14 +119,37 @@ export async function runOutageManagement(input: {
   if (token && decision.clearInflight) {
     const pending = token.inflight;
     let cleared: ManagementToken = { ...token, inflight: null };
-    if (pending?.role === "entry" && short && short.productId === pending.productId) {
-      const price = pending.stopPriceUsd ?? null;
-      cleared = bindConfirmedShort(cleared, short, input.now, price, price != null ? "entry-intent" : null);
+    if (
+      pending?.role === "entry" &&
+      pending.trialId === token.trialId &&
+      short &&
+      short.productId === pending.productId &&
+      short.symbol === pending.productSymbol
+    ) {
+      const provenance: StopProvenance | null =
+        pending.stopPriceUsd != null && pending.stopPriceUsd > 0
+          ? { source: "entry-intent", stopPriceUsd: pending.stopPriceUsd, entryClientOrderId: pending.clientOrderId }
+          : null;
+      cleared = bindConfirmedShort(cleared, short, input.now, provenance);
     }
     next = cleared;
   }
+  if (next && position.kind === "flat" && !next.inflight) {
+    next = markConfirmedFlat(next, input.now);
+  }
   if (next && decision.bindShort && short && !next.inflight) {
-    next = bindConfirmedShort(next, short, input.now, null, null);
+    next = bindConfirmedShort(next, short, input.now, null);
+  }
+  const bookStop = short && orders === "readable" ? coveringStop(orderBody, short) : null;
+  if (next && short && bookStop && !next.inflight && next.flatAt == null) {
+    const bound = next.stopIntent != null && stopIntentBinds(next, next.stopIntent, short, input.now);
+    if (!bound) {
+      next = bindConfirmedShort(next, short, input.now, {
+        source: "book-confirmed",
+        stopPriceUsd: bookStop.stopPriceUsd,
+        coveringClientOrderId: bookStop.clientOrderId,
+      });
+    }
   }
   if (next && next !== token) {
     const wrote = await writeManagementToken(dir, next);
@@ -155,8 +182,37 @@ export async function runOutageManagement(input: {
   };
 }
 
+function coveringStop(
+  body: unknown,
+  short: { productId: number; size: number },
+): { stopPriceUsd: number; clientOrderId: string } | null {
+  const book = readOrderBook(body);
+  if (!book.ok || book.truncated) return null;
+  const rows = Array.isArray(body)
+    ? body
+    : body && typeof body === "object" && Array.isArray((body as { result?: unknown }).result)
+      ? ((body as { result: unknown[] }).result)
+      : null;
+  if (!rows) return null;
+  const found: { stopPriceUsd: number; clientOrderId: string }[] = [];
+  for (const row of rows) {
+    const order = parseStrictOrder(row);
+    if (!order || !stopCoversPosition(order, short)) continue;
+    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+    const price = Number((row as { stop_price?: unknown }).stop_price);
+    if (!order.clientOrderId || !(price > 0) || !Number.isFinite(price)) return null;
+    found.push({ stopPriceUsd: price, clientOrderId: order.clientOrderId });
+  }
+  return found.length === 1 ? found[0] : null;
+}
+
 function managementIntent(token: ManagementToken, now: number, kill: boolean, databaseAvailable: boolean): LiveIntent {
-  const stop = token.stopIntent?.stopPriceUsd ?? null;
+  const fresh =
+    token.productId != null && token.productSymbol != null && token.confirmedShortSize != null
+      ? { productId: token.productId, symbol: token.productSymbol, size: token.confirmedShortSize }
+      : null;
+  const stop =
+    token.stopIntent && fresh && stopIntentBinds(token, token.stopIntent, fresh, now) ? token.stopIntent.stopPriceUsd : null;
   return {
     apiBase: INDIA_API_ORIGIN,
     now,

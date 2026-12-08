@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, lstat, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -14,7 +14,10 @@ import {
   KILL_FLATTEN_UNKNOWN,
   STOP_OUTCOME_UNKNOWN,
   applyTrial,
+  bindConfirmedShort,
+  markConfirmedFlat,
   parseManagementToken,
+  parseStopIntent,
   stopIntentBinds,
   type ManagementToken,
   type StopIntent,
@@ -25,6 +28,7 @@ import { gateOutagePost } from "./live/authority.ts";
 import { runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import {
   acquireManagementAuthority,
+  managementAuthorityRevoked,
   readManagementToken,
   releaseManagementAuthority,
   stateDirFromEnv,
@@ -51,6 +55,8 @@ function token(patch: Partial<ManagementToken> = {}): ManagementToken {
     shortGeneration: 1,
     confirmedShortSize: -4,
     confirmedAt: NOW - 3_600_000,
+    flatAt: null,
+    openedByClientOrderId: "slentry-open",
     stopIntent: null,
     inflight: null,
     mode: "manage",
@@ -66,6 +72,8 @@ function boundStop(row: ManagementToken, patch: Partial<StopIntent> = {}): StopI
     shortGeneration: row.shortGeneration,
     stopPriceUsd: 11,
     source: "entry-intent",
+    entryClientOrderId: row.openedByClientOrderId,
+    coveringClientOrderId: null,
     intentAt: NOW - 3_600_000,
     boundConfirmedAt: row.confirmedAt ?? NOW,
     boundSize: -4,
@@ -147,12 +155,39 @@ test("unresolved entry inflight blocks every post and NOT_FOUND does not clear i
   assert.equal(found.clearInflight, true);
   assert.equal(found.post, "none");
   assert.match(found.phrase ?? "", /No stop or entry/);
-  assert.equal(classifyClientLookup(null, "slentry1"), "not-found");
-  assert.equal(classifyClientLookup({ success: false }, "slentry1"), "unavailable");
+  const expected = { clientOrderId: "slentry1", productId: 27, role: "entry" as const };
+  const strictClosed = {
+    id: 1,
+    product_id: 27,
+    client_order_id: "slentry1",
+    side: "sell",
+    state: "closed",
+    size: 2,
+    reduce_only: false,
+    stop_order_type: null,
+  };
+  assert.equal(classifyClientLookup(null, expected), "unavailable");
+  assert.equal(classifyClientLookup({ result: null }, expected), "unavailable");
+  assert.equal(classifyClientLookup({ success: true, result: null }, expected), "unavailable");
+  assert.equal(classifyClientLookup({ success: false, result: { empty: true }, error: { code: "not_found" } }, expected), "unavailable");
+  assert.equal(classifyClientLookup({ success: true }, expected), "unavailable");
+  assert.equal(classifyClientLookup({ success: true, result: { client_order_id: "slentry1", state: "closed" } }, expected), "unavailable");
+  assert.equal(classifyClientLookup({ success: true, result: { ...strictClosed, client_order_id: "other" } }, expected), "unavailable");
+  assert.equal(classifyClientLookup({ success: true, result: { ...strictClosed, product_id: 99 } }, expected), "unavailable");
   assert.equal(
-    classifyClientLookup({ success: true, result: { client_order_id: "slentry1", state: "closed" } }, "slentry1"),
-    "found-terminal",
+    classifyClientLookup(
+      { success: true, result: { ...strictClosed, side: "buy", reduce_only: true, stop_order_type: "stop_loss_order" } },
+      expected,
+    ),
+    "unavailable",
   );
+  assert.equal(classifyClientLookup({ success: true, result: strictClosed }, expected), "found-terminal");
+  const explicit = { success: true, result: { empty: true }, error: { code: "not_found" } };
+  assert.equal(classifyClientLookup(explicit, expected), "not-found");
+  const explicitDecision = decision({ token: row, lookup: "not-found" });
+  assert.equal(explicitDecision.clearInflight, false);
+  assert.equal(explicitDecision.post, "none");
+  assert.equal(explicitDecision.entryAuthorized, false);
 });
 
 test("stop and flatten inflight are not retried, and a visible cover or a flat read can clear them", () => {
@@ -231,6 +266,83 @@ test("a missing, expired, or mismatched stop never flattens, and a fresh short s
   const killed = decision({ token: { ...row, killedAt: NOW }, orders: "unknown", covering: null });
   assert.equal(killed.phrase, KILL_BOOK_UNREADABLE);
   assert.equal(killed.post, "none");
+});
+
+test("a confirmed flat starts a new short generation and drops the previous stop", () => {
+  const open = token({ stopIntent: boundStop(token()) });
+  const sized = bindConfirmedShort(
+    open,
+    { productId: 27, symbol: "BTCUSD", size: -2 },
+    NOW,
+    { source: "entry-intent", stopPriceUsd: 99, entryClientOrderId: "new-entry" },
+  );
+  assert.equal(sized.shortGeneration, 1);
+  assert.equal(sized.stopIntent?.stopPriceUsd, 11);
+  assert.equal(sized.confirmedShortSize, -2);
+  assert.equal(sized.openedByClientOrderId, "slentry-open");
+
+  const flat = markConfirmedFlat(open, NOW);
+  assert.equal(flat.shortGeneration, 1);
+  assert.equal(flat.flatAt, NOW);
+  assert.equal(flat.stopIntent, null);
+  assert.equal(flat.confirmedShortSize, null);
+  assert.equal(flat.openedByClientOrderId, null);
+  const again = markConfirmedFlat(flat, NOW + 1);
+  assert.equal(again, flat);
+
+  const reopened = bindConfirmedShort(flat, { productId: 27, symbol: "BTCUSD", size: -1 }, NOW + 1_000, null);
+  assert.equal(reopened.shortGeneration, 2);
+  assert.equal(reopened.productId, 27);
+  assert.equal(reopened.stopIntent, null);
+  assert.equal(reopened.flatAt, null);
+
+  const moved = bindConfirmedShort(open, { productId: 99, symbol: "ETHUSD", size: -1 }, NOW, null);
+  assert.equal(moved.shortGeneration, 2);
+  assert.equal(moved.stopIntent, null);
+  assert.equal(moved.productSymbol, "ETHUSD");
+
+  const unknown = decision({ token: open, position: { kind: "unknown" } });
+  assert.equal(unknown.bindShort, false);
+  assert.equal(unknown.post, "none");
+  assert.equal(open.shortGeneration, 1);
+  assert.equal(open.stopIntent?.stopPriceUsd, 11);
+  assert.equal(open.flatAt, null);
+});
+
+test("stop provenance is source-specific and a rejected intent does not flatten", () => {
+  const row = token();
+  const fresh = { productId: 27, symbol: "BTCUSD", size: -2 };
+  const entry = boundStop(row);
+  assert.equal(stopIntentBinds(row, entry, fresh, NOW), true);
+  assert.equal(decision({ token: { ...row, stopIntent: entry } }).post, "stop");
+
+  const previousGeneration = token({ shortGeneration: 2, stopIntent: entry });
+  assert.equal(stopIntentBinds(previousGeneration, entry, fresh, NOW), false);
+  const rejected = decision({ token: previousGeneration });
+  assert.equal(rejected.post, "none");
+  assert.match(rejected.phrase ?? "", /NO VALID STOP INTENT/);
+
+  const book = boundStop(row, { source: "book-confirmed", entryClientOrderId: null, coveringClientOrderId: "cover-1" });
+  assert.equal(stopIntentBinds(row, book, fresh, NOW), true);
+  assert.equal(parseStopIntent({ ...book, coveringClientOrderId: null }), null);
+  assert.equal(parseStopIntent({ ...book, entryClientOrderId: "slentry-open" }), null);
+  assert.equal(stopIntentBinds(row, { ...entry, entryClientOrderId: "other" }, fresh, NOW), false);
+  assert.equal(stopIntentBinds(row, { ...entry, productSymbol: "ETHUSD" }, fresh, NOW), false);
+  assert.equal(stopIntentBinds(row, { ...entry, trialId: "other" }, fresh, NOW), false);
+  assert.equal(stopIntentBinds(row, { ...entry, intentAt: NOW + 120_000 }, fresh, NOW), false);
+  assert.equal(decision({ token: token({ stopIntent: null }) }).post, "none");
+
+  const flat = markConfirmedFlat({ ...row, stopIntent: entry }, NOW);
+  const adopted = bindConfirmedShort(flat, { productId: 27, symbol: "BTCUSD", size: -1 }, NOW + 5, {
+    source: "entry-intent",
+    stopPriceUsd: 12,
+    entryClientOrderId: "entry-b",
+  });
+  assert.equal(adopted.shortGeneration, 2);
+  assert.equal(adopted.openedByClientOrderId, "entry-b");
+  assert.equal(adopted.stopIntent?.stopPriceUsd, 12);
+  assert.equal(adopted.stopIntent?.shortGeneration, 2);
+  assert.notEqual(adopted.stopIntent?.stopPriceUsd, 11);
 });
 
 test("a stable stop id does not change every minute", () => {
@@ -599,6 +711,120 @@ test("a database outage restores the bound stop at the fresh size and does not e
     const quiet = await runOutageManagement({ now: NOW, exchange: naked.exchange, readOnly: true, databaseAvailable: false });
     assert.match(quiet.phrase ?? "", /READ ONLY/);
     assert.equal(quiet.posted, false);
+
+    const tracked = token({ shortGeneration: 3, stopIntent: boundStop(token({ shortGeneration: 3 })) });
+    assert.equal(await writeManagementToken(dir, tracked), true);
+    const unknownBook = scripted((call) => {
+      if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return { success: false };
+      return undefined;
+    });
+    const unknownRun = await runOutageManagement({
+      now: NOW,
+      exchange: unknownBook.exchange,
+      readOnly: false,
+      databaseAvailable: false,
+    });
+    assert.equal(unknownRun.posted, false);
+    const afterUnknown = await readManagementToken(dir);
+    assert.equal(afterUnknown?.shortGeneration, 3);
+    assert.equal(afterUnknown?.flatAt, null);
+    assert.equal(afterUnknown?.stopIntent?.stopPriceUsd, 11);
+
+    const flatExchange = scripted((call) => {
+      if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return ok([]);
+      return undefined;
+    });
+    const closed = await runOutageManagement({
+      now: NOW + 1_000,
+      exchange: flatExchange.exchange,
+      readOnly: false,
+      databaseAvailable: false,
+    });
+    assert.equal(closed.posted, false);
+    const flattened = await readManagementToken(dir);
+    assert.equal(flattened?.shortGeneration, 3);
+    assert.ok(flattened?.flatAt != null);
+    assert.equal(flattened?.stopIntent, null);
+
+    const reopenBook = scripted((call) => {
+      if (call.path === "/v2/positions/margined") return ok([shortRow]);
+      if (call.path === "/v2/orders") return ok([]);
+      return undefined;
+    });
+    const reopenedRun = await runOutageManagement({
+      now: NOW + 2_000,
+      exchange: reopenBook.exchange,
+      readOnly: false,
+      databaseAvailable: false,
+    });
+    assert.equal(reopenedRun.posted, false);
+    assert.equal(reopenBook.calls.some((call) => call.method === "POST"), false);
+    const reopened = await readManagementToken(dir);
+    assert.equal(reopened?.shortGeneration, 4);
+    assert.equal(reopened?.productId, 27);
+    assert.equal(reopened?.stopIntent, null);
+
+    const cover = {
+      id: 3,
+      product_id: 27,
+      client_order_id: "cover-1",
+      side: "buy",
+      state: "open",
+      size: 2,
+      reduce_only: true,
+      stop_order_type: "stop_loss_order",
+      stop_price: "11.5",
+    };
+    const coveredBook = scripted((call) => {
+      if (call.path === "/v2/positions/margined") return ok([shortRow]);
+      if (call.path === "/v2/orders") return ok([cover]);
+      return undefined;
+    });
+    const adopted = await runOutageManagement({
+      now: NOW + 3_000,
+      exchange: coveredBook.exchange,
+      readOnly: false,
+      databaseAvailable: false,
+    });
+    assert.equal(adopted.posted, false);
+    assert.equal(coveredBook.calls.some((call) => call.method === "POST"), false);
+    const savedCover = await readManagementToken(dir);
+    assert.equal(savedCover?.shortGeneration, 4);
+    assert.equal(savedCover?.stopIntent?.source, "book-confirmed");
+    assert.equal(savedCover?.stopIntent?.stopPriceUsd, 11.5);
+    assert.equal(savedCover?.stopIntent?.coveringClientOrderId, "cover-1");
+
+    assert.ok(reopened);
+    await writeManagementToken(dir, { ...reopened, stopIntent: null });
+    const second = { ...cover, id: 4, client_order_id: "cover-2", stop_price: "12" };
+    const both = scripted((call) => {
+      if (call.path === "/v2/positions/margined") return ok([shortRow]);
+      if (call.path === "/v2/orders") return ok([cover, second]);
+      return undefined;
+    });
+    const ambiguous = await runOutageManagement({
+      now: NOW + 3_500,
+      exchange: both.exchange,
+      readOnly: false,
+      databaseAvailable: false,
+    });
+    assert.equal(ambiguous.posted, false);
+    assert.equal((await readManagementToken(dir))?.stopIntent, null);
+
+    const unpriced = { ...cover, stop_price: null, client_order_id: "cover-3" };
+    const unpricedBook = scripted((call) => {
+      if (call.path === "/v2/positions/margined") return ok([shortRow]);
+      if (call.path === "/v2/orders") return ok([unpriced]);
+      return undefined;
+    });
+    const guessed = await runOutageManagement({
+      now: NOW + 4_000,
+      exchange: unpricedBook.exchange,
+      readOnly: false,
+      databaseAvailable: false,
+    });
+    assert.equal(guessed.posted, false);
+    assert.equal((await readManagementToken(dir))?.stopIntent, null);
     assert.equal(stateDirFromEnv(), dir);
   } finally {
     await releaseManagementAuthority();
@@ -606,4 +832,57 @@ test("a database outage restores the bound stop at the fresh size and does not e
     else process.env.SHORTLINE_STATE_DIR = previous;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a lock with the wrong mode is refused and is not chmodded into compliance", async () => {
+  const dir = await tempState();
+  const lock = path.join(dir, "management-token.lock");
+  await writeFile(lock, "");
+  await chmod(lock, 0o644);
+  try {
+    const result = await acquireManagementAuthority(dir);
+    assert.equal(result.ok, false);
+    assert.equal((await lstat(lock)).mode & 0o777, 0o644);
+    assert.equal(managementAuthorityRevoked(), false);
+  } finally {
+    await releaseManagementAuthority();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a token symlink or a world-readable token revokes management and is not repaired", async () => {
+  const modeDir = await tempState();
+  try {
+    assert.equal((await acquireManagementAuthority(modeDir)).ok, true);
+    const row = token({ stopIntent: boundStop(token()) });
+    assert.equal(await writeManagementToken(modeDir, row), true);
+    const tokenPath = path.join(modeDir, "management-token.json");
+    assert.equal((await lstat(tokenPath)).mode & 0o777, 0o600);
+    await chmod(tokenPath, 0o644);
+    assert.equal(await readManagementToken(modeDir), null);
+    assert.equal(managementAuthorityRevoked(), true);
+    assert.equal((await lstat(tokenPath)).mode & 0o777, 0o644);
+    assert.equal((await acquireManagementAuthority(modeDir)).ok, false);
+  } finally {
+    await releaseManagementAuthority();
+    await rm(modeDir, { recursive: true, force: true });
+  }
+
+  const linkDir = await tempState();
+  const child = spawn(
+    process.execPath,
+    ["--experimental-strip-types", path.resolve("scripts/shortline-lock-check.ts"), "token-symlink", linkDir],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let output = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    output += chunk.toString("utf8");
+  });
+  const code = await new Promise<number | null>((resolve) => child.once("exit", resolve));
+  assert.equal(code, 0);
+  assert.match(output, /UNREAD/);
+  assert.match(output, /REVOKED/);
+  assert.doesNotMatch(output, /REACQUIRED/);
+  assert.equal((await lstat(path.join(linkDir, "management-token.json"))).isSymbolicLink(), true);
+  await rm(linkDir, { recursive: true, force: true });
 });

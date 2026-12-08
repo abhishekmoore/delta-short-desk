@@ -166,6 +166,10 @@ function listedOrderRows(body: unknown): { ok: true; rows: unknown[] } | { ok: f
   return { ok: true, rows: record.result };
 }
 
+export function parseStrictOrder(row: unknown): RestingOrder | null {
+  return strictOrder(row);
+}
+
 /** Every field required to tell a stop or a reduce-only close from a normal order. Missing means unknown, not a default. */
 function strictOrder(row: unknown): RestingOrder | null {
   if (!row || typeof row !== "object" || Array.isArray(row)) return null;
