@@ -70,6 +70,7 @@ export async function maybeRunLive(
   const symbol = proposal?.symbol ?? null;
   const spec = symbol ? specs.get(symbol) : undefined;
   const ticker = symbol ? bySymbol.get(symbol) : undefined;
+  const heldSpec = heldSymbol ? specs.get(heldSymbol) : undefined;
   const risk = input.view.risk;
   const approved = risk?.outcome === "APPROVE" || risk?.outcome === "APPROVE_WITH_REDUCED_SIZE";
   const proposalReady = Boolean(spec && ticker && proposal?.entry != null && proposal.stop != null);
@@ -95,7 +96,9 @@ export async function maybeRunLive(
     armedTotalInr: input.trial.armedTotalInr,
     heldSymbol,
     heldStopUsd: heldStop > 0 ? heldStop : null,
-    tickSize: spec?.tickSize && spec.tickSize > 0 ? spec.tickSize : null,
+    tickSize: heldSymbol
+      ? heldSpec?.tickSize && heldSpec.tickSize > 0 ? heldSpec.tickSize : null
+      : spec?.tickSize && spec.tickSize > 0 ? spec.tickSize : null,
     symbol: marketOk ? symbol : heldSymbol,
     productId: spec?.productId ?? null,
     settlingAsset: spec?.settlingAsset ?? "",
@@ -107,7 +110,9 @@ export async function maybeRunLive(
     entryUsd: proposal?.entry ?? null,
     stopUsd: proposal?.stop ?? (heldStop > 0 ? heldStop : null),
     takeProfitUsd: proposal?.tp1 ?? null,
-    contractValue: spec?.contractValue ?? proposal?.contractValue ?? null,
+    contractValue: heldSymbol
+      ? heldSpec?.contractValue ?? null
+      : spec?.contractValue ?? proposal?.contractValue ?? null,
     initialMargin: spec?.initialMargin ?? null,
     exchangeLeverageCap: proposal?.maxExchangeLeverage ?? spec?.maxExchangeLeverage ?? 1,
     configuredLeverageCap: cap,
