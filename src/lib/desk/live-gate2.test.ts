@@ -1260,6 +1260,9 @@ test("an expired trial can still be armed from a read-only probe and a changed r
           if (input.path === "/v2/wallet/balances") {
             return { success: true, result: [{ asset_symbol: "INR", available_balance: "100000", balance: "250000", user_id: 42 }] };
           }
+          if (input.path === "/v2/users/trading_preferences") {
+            return { success: true, result: { user_id: 42 } };
+          }
           if (input.path === "/v2/sub_accounts") {
             return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
           }
