@@ -132,3 +132,13 @@ A stale or expired queue row is dropped even if it is the head. Another name is 
 - No LLM writes a price, a lesson, or a memory note.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map.
+
+## STRKUSD read-only scanner
+
+A Windows PowerShell 5.1 utility is available at `scripts/strkusd-scanner.ps1`. From the repository root, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\strkusd-scanner.ps1
+```
+
+It reads public Delta Exchange India ticker and completed 15m/1h/4h candles, validates ticker freshness, and reports `SHORT WATCH`, `LONG WATCH`, or `WAIT`. It does not use API keys or place orders. See [`scripts/STRKUSD-SCANNER.md`](scripts/STRKUSD-SCANNER.md). This local diagnostic script is not the VPS worker and should not be installed as a server service.
