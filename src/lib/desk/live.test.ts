@@ -658,7 +658,7 @@ test("a rejected or malformed wallet or margin payload is not a balance", async 
   assert.equal(calls.every((call) => call.method === "GET"), true);
 });
 
-test("an unmeasured wallet total blocks a new entry and an open loss is not taken from the API pnl fields", async () => {
+test("trial loss uses computed open mark PnL, not unlabeled API pnl fields, and flattens at the cap", async () => {
   const blind = scripted((call) => {
     if (call.path === "/v2/wallet/balances") return [walletRow];
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
@@ -679,17 +679,24 @@ test("an unmeasured wallet total blocks a new entry and an open loss is not take
   assert.equal(halted.status, "daily-loss");
   assert.equal(rich.calls.some((call) => call.method === "POST"), false);
 
+  let positionReads = 0;
   const marked = scripted((call) => {
     if (call.path === "/v2/wallet/balances") return [walletRow];
     if (call.path === "/v2/positions/margined") {
       return [{ ...shortRow, size: -100, entry_price: "10", mark_price: "11", contract_value: "1", realized_pnl: "-999999" }];
     }
     if (call.path === "/v2/orders") return [pendingStop(100)];
+    if (call.path === "/v2/positions") {
+      positionReads += 1;
+      return { size: positionReads === 1 ? -100 : 0, product_id: 27, product_symbol: "BTCUSD", entry_price: "10", mark_price: "11" };
+    }
+    if (call.method === "POST") return { id: 9, size: 100, unfilled_size: 0, state: "filled" };
     return undefined;
   });
-  const held = await runLiveSession(marked.exchange, intent({ entriesAllowed: false }));
-  assert.equal(held.status, "protected");
-  assert.equal(held.realizedPnlUsd, null);
-  assert.match(held.alert ?? "", /DAILY LOSS/);
-  assert.equal(marked.calls.some((call) => call.method === "POST"), false);
+  const closed = await runLiveSession(marked.exchange, intent({ entriesAllowed: false }));
+  assert.equal(closed.status, "flattened");
+  assert.equal(closed.openPnlInr, -8500);
+  assert.equal(closed.walletLossInr, 8500);
+  assert.equal(closed.realizedPnlUsd, null);
+  assert.equal(marked.calls.some((call) => call.method === "POST" && call.body?.reduce_only === "true"), true);
 });
