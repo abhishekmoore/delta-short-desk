@@ -339,6 +339,35 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
   assert.equal(stopCoversPosition(currentStop, expectedPosition, expectedStop), true);
 });
 
+test("live management refreshes position size, entry and mark before measuring risk", async () => {
+  const fresh = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return [shortRow];
+    if (call.path === "/v2/positions" && call.query === "product_id=27") return { size: -3, entry_price: "100" };
+    if (call.path === "/v2/tickers/BTCUSD") return { symbol: "BTCUSD", mark_price: "100", timestamp: 1_700_000_000 };
+    if (call.path === "/v2/orders") return [pendingStop(3)];
+    return undefined;
+  });
+  const report = await runLiveSession(fresh.exchange, intent({ requireFreshPositionData: true }));
+  assert.equal(report.status, "protected");
+  assert.equal(report.positionSize, -3);
+  assert.equal(report.position?.entryPrice, 100);
+  assert.equal(report.position?.markPrice, 100);
+  assert.equal(report.openPnlInr, 0);
+  assert.equal(fresh.calls.some((call) => call.path === "/v2/positions" && call.query === "product_id=27"), true);
+  assert.equal(fresh.calls.some((call) => call.path === "/v2/tickers/BTCUSD"), true);
+
+  const stale = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return [shortRow];
+    if (call.path === "/v2/positions" && call.query === "product_id=27") return { size: -4, entry_price: "100" };
+    if (call.path === "/v2/tickers/BTCUSD") return { symbol: "BTCUSD", mark_price: "100", timestamp: 1_699_999_980 };
+    return undefined;
+  });
+  const rejected = await runLiveSession(stale.exchange, intent({ requireFreshPositionData: true }));
+  assert.equal(rejected.status, "unconfirmed");
+  assert.match(rejected.error ?? "", /missing or stale/);
+  assert.equal(stale.calls.some((call) => call.method !== "GET"), false);
+});
+
 test("external wallet cashflows and incomplete transaction history block trial entries", async () => {
   const external = scripted((call) => {
     if (call.path === "/v2/wallet/transactions") {
