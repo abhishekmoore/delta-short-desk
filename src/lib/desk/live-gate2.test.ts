@@ -776,6 +776,7 @@ test("database outage refuses to invent a contract tick size for a missing stop"
       reduce_only: true,
       stop_order_type: "stop_loss_order",
       stop_price: "11.5",
+      stop_trigger_method: "mark_price",
     };
     const coveredBook = scripted((call) => {
       if (call.path === "/v2/positions/margined") return ok([shortRow]);
