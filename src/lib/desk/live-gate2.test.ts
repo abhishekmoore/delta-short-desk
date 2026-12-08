@@ -1307,3 +1307,17 @@ test("an expired trial can still be armed from a read-only probe and a changed r
   });
 });
 
+
+
+test("authority lease state is shared across duplicate module instances", async () => {
+  const duplicate = await import(new URL("./live/authority.ts?duplicate=lease-state", import.meta.url).href);
+  const previous = currentLeaseEpoch();
+  try {
+    noteLeaseEpoch(7319);
+    assert.equal(duplicate.currentLeaseEpoch(), 7319);
+    duplicate.noteLeaseEpoch(7320);
+    assert.equal(currentLeaseEpoch(), 7320);
+  } finally {
+    noteLeaseEpoch(previous);
+  }
+});
