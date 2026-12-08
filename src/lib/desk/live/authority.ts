@@ -54,12 +54,12 @@ export function noteLeaseEpoch(epoch: number | null): void {
     state.leaseEpoch = null;
     return;
   }
-  if (state.leaseEpoch !== epoch) state.state.readOnlyCycle = true;
+  if (state.leaseEpoch !== epoch) state.readOnlyCycle = true;
   state.leaseEpoch = epoch;
 }
 
 export function noteReadOnlyCycle(): void {
-  readOnlyCycle = true;
+  state.readOnlyCycle = true;
 }
 
 export function consumeReadOnlyCycle(): boolean {
