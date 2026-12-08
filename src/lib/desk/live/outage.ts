@@ -5,6 +5,7 @@ import { bindConfirmedShort, markConfirmedFlat, stopIntentBinds, type Management
 import { decideManagement, classifyClientLookup, type OrderView, type PositionView } from "./outage-policy.ts";
 import { managementIntegrityOk, managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./token-store.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
+import { stableStopClientId } from "./orders.ts";
 
 export type OutageCycleResult = {
   phrase: string | null;
@@ -82,9 +83,18 @@ export async function runOutageManagement(input: {
   const parsedOrders = orderBody == null ? null : readOrderBook(orderBody);
   const orders: OrderView = parsedOrders && parsedOrders.ok && !parsedOrders.truncated ? "readable" : "unknown";
   const short = position.kind === "short" ? position : null;
+  const expectedStop = token?.stopIntent && short &&
+    stopIntentBinds(token, token.stopIntent, short, input.now)
+      ? {
+          clientOrderId: token.stopIntent.source === "book-confirmed"
+            ? token.stopIntent.coveringClientOrderId!
+            : stableStopClientId(token.trialId, short.productId, token.shortGeneration),
+          stopPrice: token.stopIntent.stopPriceUsd,
+        }
+      : null;
   const covering =
-    orders === "readable" && parsedOrders && parsedOrders.ok && short
-      ? parsedOrders.orders.some((order) => stopCoversPosition(order, short))
+    orders === "readable" && parsedOrders && parsedOrders.ok && short && expectedStop
+      ? parsedOrders.orders.some((order) => stopCoversPosition(order, short, expectedStop))
       : orders === "readable"
         ? false
         : null;
@@ -140,7 +150,9 @@ export async function runOutageManagement(input: {
   if (next && decision.bindShort && short && !next.inflight) {
     next = bindConfirmedShort(next, short, input.now, null);
   }
-  const bookStop = short && orders === "readable" ? coveringStop(orderBody, short) : null;
+  const bookStop = short && orders === "readable" && expectedStop
+    ? coveringStop(orderBody, short, expectedStop)
+    : null;
   if (next && short && bookStop && !next.inflight && next.flatAt == null) {
     const bound = next.stopIntent != null && stopIntentBinds(next, next.stopIntent, short, input.now);
     if (!bound) {
@@ -185,6 +197,7 @@ export async function runOutageManagement(input: {
 function coveringStop(
   body: unknown,
   short: { productId: number; size: number },
+  expected: { clientOrderId: string; stopPrice: number },
 ): { stopPriceUsd: number; clientOrderId: string } | null {
   const book = readOrderBook(body);
   if (!book.ok || book.truncated) return null;
@@ -197,7 +210,7 @@ function coveringStop(
   const found: { stopPriceUsd: number; clientOrderId: string }[] = [];
   for (const row of rows) {
     const order = parseStrictOrder(row);
-    if (!order || !stopCoversPosition(order, short)) continue;
+    if (!order || !stopCoversPosition(order, short, expected)) continue;
     if (!row || typeof row !== "object" || Array.isArray(row)) return null;
     const price = Number((row as { stop_price?: unknown }).stop_price);
     if (!order.clientOrderId || !(price > 0) || !Number.isFinite(price)) return null;
