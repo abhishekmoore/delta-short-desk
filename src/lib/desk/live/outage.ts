@@ -93,8 +93,8 @@ export async function runOutageManagement(input: {
         }
       : null;
   const covering =
-    orders === "readable" && parsedOrders && parsedOrders.ok && short && expectedStop
-      ? parsedOrders.orders.some((order) => stopCoversPosition(order, short, expectedStop))
+    orders === "readable" && parsedOrders && parsedOrders.ok && short
+      ? coveringStop(orderBody, short, expectedStop) != null
       : orders === "readable"
         ? false
         : null;
@@ -150,7 +150,7 @@ export async function runOutageManagement(input: {
   if (next && decision.bindShort && short && !next.inflight) {
     next = bindConfirmedShort(next, short, input.now, null);
   }
-  const bookStop = short && orders === "readable" && expectedStop
+  const bookStop = short && orders === "readable"
     ? coveringStop(orderBody, short, expectedStop)
     : null;
   if (next && short && bookStop && !next.inflight && next.flatAt == null) {
@@ -197,7 +197,7 @@ export async function runOutageManagement(input: {
 function coveringStop(
   body: unknown,
   short: { productId: number; size: number },
-  expected: { clientOrderId: string; stopPrice: number },
+  expected: { clientOrderId: string; stopPrice: number } | null,
 ): { stopPriceUsd: number; clientOrderId: string } | null {
   const book = readOrderBook(body);
   if (!book.ok || book.truncated) return null;
@@ -210,11 +210,25 @@ function coveringStop(
   const found: { stopPriceUsd: number; clientOrderId: string }[] = [];
   for (const row of rows) {
     const order = parseStrictOrder(row);
-    if (!order || !stopCoversPosition(order, short, expected)) continue;
+    if (!order) continue;
+    const price = order.stopPrice;
+    const strictCandidate =
+      (order.state === "pending" || order.state === "open") &&
+      order.productId === short.productId &&
+      order.stopOrderType === "stop_loss_order" &&
+      order.stopTriggerMethod === "mark_price" &&
+      order.reduceOnly &&
+      order.side === "buy" &&
+      order.size + 1e-9 >= Math.abs(short.size) &&
+      order.clientOrderId != null &&
+      price != null &&
+      (expected == null ||
+        (order.clientOrderId === expected.clientOrderId &&
+          Math.abs(price - expected.stopPrice) <= Math.max(1e-8, expected.stopPrice * 1e-8)));
+    if (!strictCandidate) continue;
     if (!row || typeof row !== "object" || Array.isArray(row)) return null;
-    const price = Number((row as { stop_price?: unknown }).stop_price);
-    if (!order.clientOrderId || !(price > 0) || !Number.isFinite(price)) return null;
-    found.push({ stopPriceUsd: price, clientOrderId: order.clientOrderId });
+    if (!order.clientOrderId || !(price! > 0) || !Number.isFinite(price)) return null;
+    found.push({ stopPriceUsd: price!, clientOrderId: order.clientOrderId });
   }
   return found.length === 1 ? found[0] : null;
 }
