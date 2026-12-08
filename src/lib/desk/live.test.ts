@@ -219,7 +219,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     riskApprovedQty: 10_000,
   });
   assert.equal("error" in btc, true);
-  const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000 });
+  const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000, openPnlInr: 0 });
   assert.equal(TRIAL_LOSS_CAP_INR, 500);
   assert.equal(dropped.measured, true);
   if (dropped.measured) {
@@ -227,10 +227,10 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     assert.equal(dropped.lossInr, 4_000);
     assert.equal(dropped.limitInr, 500);
   }
-  const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000 });
+  const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000, openPnlInr: 0 });
   assert.equal(unchanged.measured, true);
   if (unchanged.measured) assert.equal(unchanged.breached, false);
-  assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000 }).measured, false);
+  assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000, openPnlInr: 0 }).measured, false);
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
   const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42);
