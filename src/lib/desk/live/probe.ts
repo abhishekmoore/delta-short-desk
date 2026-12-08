@@ -149,7 +149,7 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
         preferences,
         process.env.DELTA_MARGIN_MODE_MANUAL_CONFIRMATION,
       );
-      identityVerified = resolvedMode.error == null;
+      identityVerified = !("error" in resolvedMode);
       if ("marginMode" in resolvedMode) {
         marginMode = resolvedMode.marginMode;
         marginModeSource = resolvedMode.source;
