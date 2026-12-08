@@ -413,6 +413,9 @@ test("a partial fill is protected only for the filled size, and a duplicate clie
       const size = Number(call.body.size);
       return { id: 7, size, unfilled_size: size - 4 };
     }
+    if (call.path === "/v2/positions") {
+      return { size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "10", mark_price: "10" };
+    }
     if (call.body?.stop_order_type === "stop_loss_order") {
       stopSize = Number(call.body.size);
       return { id: 8 };
@@ -600,6 +603,50 @@ test("the probe accepts only an explicit empty book and refuses an unreadable on
     assert.equal(calls.every((call) => call.method === "GET"), true);
     assert.equal(calls.some((call) => /orders|positions|margin|leverage/i.test(call.path) && call.method !== "GET"), false);
   }
+});
+
+test("a rejected or malformed wallet or margin payload is not a balance", async () => {
+  const calls: LiveCall[] = [];
+  const probe = async (wallet: unknown, margin: unknown) => {
+    calls.length = 0;
+    return probeAccount(
+      {
+        async call(input) {
+          calls.push(input);
+          if (input.method !== "GET") throw new Error("probe sent a write");
+          if (input.path === "/v2/wallet/balances") return wallet;
+          if (input.path === "/v2/sub_accounts") return margin;
+          if (input.path === "/v2/positions/margined" || input.path === "/v2/orders") return { success: true, result: [] };
+          if (input.path === "/v2/products") return { success: true, result: [] };
+          return { success: true, result: [] };
+        },
+      },
+      null,
+    );
+  };
+  const isolated = { success: true, result: [{ id: 42, margin_mode: "isolated" }] };
+  const rejectedWallet = await probe({ success: false, result: [walletRow] }, isolated);
+  assert.equal(rejectedWallet.suitable, false);
+  assert.equal(rejectedWallet.walletAvailableInr, null);
+  assert.match(rejectedWallet.reason, /rejected/);
+  const missingWallet = await probe({ success: true }, isolated);
+  assert.equal(missingWallet.suitable, false);
+  assert.equal(missingWallet.walletAvailableInr, null);
+  assert.match(missingWallet.reason, /no result/);
+  const malformedWallet = await probe({ success: true, result: { available_balance: "100000", user_id: 42 } }, isolated);
+  assert.equal(malformedWallet.suitable, false);
+  assert.match(malformedWallet.reason, /not a list/);
+  const rejectedMargin = await probe(
+    { success: true, result: [walletRow] },
+    { success: false, result: [{ id: 42, margin_mode: "isolated" }] },
+  );
+  assert.equal(rejectedMargin.suitable, false);
+  assert.equal(rejectedMargin.marginMode, null);
+  assert.match(rejectedMargin.reason, /rejected/);
+  const malformedMargin = await probe({ success: true, result: [walletRow] }, { success: true, result: { margin_mode: "isolated" } });
+  assert.equal(malformedMargin.suitable, false);
+  assert.equal(malformedMargin.marginMode, null);
+  assert.equal(calls.every((call) => call.method === "GET"), true);
 });
 
 test("an unmeasured wallet total blocks a new entry and an open loss is not taken from the API pnl fields", async () => {

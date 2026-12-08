@@ -2,10 +2,13 @@ import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, TRIAL_MS, UNLOCK_VALUE, assessTr
 import { createDeltaExchange } from "./http.ts";
 import { auditLive, loadLastAudit, loadTrial, saveTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
-import { readMarginedBook } from "./reconcile.ts";
+import { readMarginedBook, readOrderBook } from "./reconcile.ts";
 import { presentExecution, releaseToPaperDecision } from "./safety.ts";
-import { runLiveSession, type LiveIntent } from "./session.ts";
+import { ORDER_LIST_QUERY, runLiveSession, type LiveIntent } from "./session.ts";
 import { probeAccount } from "./probe.ts";
+import { liveExecutionInFlight, withLiveLock } from "./lock.ts";
+import { loadRuntime } from "../store.ts";
+import { resolveConfig } from "../types.ts";
 
 export type LivePanel = {
   mode: "PAPER" | "LIVE";
@@ -111,7 +114,13 @@ export async function livePanel(now = Date.now()): Promise<LivePanel> {
   });
   const pass = await loadLastAudit("live-pass").catch(() => null);
   const failure = await loadLastAudit("live-error").catch(() => null);
-  const execution = presentExecution([pass, failure]);
+  const runtime = await loadRuntime().catch(() => null);
+  const staleAfterMs = Math.max(resolveConfig(process.env).cycleIntervalMs, 1) * 2.5;
+  const execution = presentExecution([pass, failure], {
+    now,
+    staleAfterMs,
+    heartbeatAt: runtime?.heartbeatAt ?? null,
+  });
   const payload = execution.usePassFields && execution.pass ? execution.pass : {};
   const shown = trial && trial.releasedAt == null ? trial : null;
   return {
@@ -185,6 +194,10 @@ export async function armLiveTrial(confirm: string, now = Date.now()): Promise<L
 }
 
 export async function killLiveTrial(confirm: string, now = Date.now()): Promise<LivePanel> {
+  return withLiveLock(() => killLiveTrialLocked(confirm, now));
+}
+
+async function killLiveTrialLocked(confirm: string, now: number): Promise<LivePanel> {
   if (confirm !== KILL_PHRASE) throw new Error("Type KILL LIVE to stop. Nothing was sent.");
   const trial = await loadTrial();
   if (!trial || trial.releasedAt != null) throw new Error("No live trial is armed.");
@@ -217,18 +230,30 @@ export async function killLiveTrial(confirm: string, now = Date.now()): Promise<
 }
 
 export async function returnToPaper(confirm: string, now = Date.now()): Promise<LivePanel> {
+  return withLiveLock(() => returnToPaperLocked(confirm, now));
+}
+
+async function returnToPaperLocked(confirm: string, now: number): Promise<LivePanel> {
   if (confirm !== PAPER_PHRASE) throw new Error("Type RETURN TO PAPER. Nothing was sent.");
   const trial = await loadTrial();
   if (!trial || trial.releasedAt != null) return livePanel(now);
   const apiKey = process.env.DELTA_API_KEY?.trim() ?? "";
   const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
   let exchangeSizes: number[] | null = null;
+  let orderBook: "empty" | "open" | "unknown" = "unknown";
   if (apiKey && apiSecret) {
+    const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
     try {
-      const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
       exchangeSizes = openSizes(await exchange.call({ method: "GET", path: "/v2/positions/margined" }));
     } catch {
       exchangeSizes = null;
+    }
+    try {
+      const orders = readOrderBook(await exchange.call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }));
+      if (!orders.ok || orders.truncated) orderBook = "unknown";
+      else orderBook = orders.orders.length === 0 ? "empty" : "open";
+    } catch {
+      orderBook = "unknown";
     }
   }
   const decision = releaseToPaperDecision({
@@ -236,6 +261,8 @@ export async function returnToPaper(confirm: string, now = Date.now()): Promise<
     killedAt: trial.killedAt,
     expiresAt: trial.expiresAt,
     exchangeSizes,
+    orderBook,
+    executionInFlight: liveExecutionInFlight(),
   });
   if (!decision.ok) throw new Error(decision.error);
   await saveTrial({ ...trial, releasedAt: now });

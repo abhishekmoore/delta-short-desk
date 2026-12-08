@@ -7,7 +7,8 @@ import type { TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { DELTA_INDIA_INR_PER_USD } from "./live/fx.ts";
 import { readMarginedBook, readOrderBook } from "./live/reconcile.ts";
-import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
+import { KILL_ATTEMPTS, KILL_BOOK_UNREADABLE, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
+import { beginLiveExecution, endLiveExecution, liveExecutionInFlight, withLiveLock } from "./live/lock.ts";
 import { liveLeverage, sizeIsolatedShort } from "./live/size.ts";
 import {
   closeAlreadyWorking,
@@ -211,15 +212,24 @@ test("a newer live-error hides a stale protected pass without deleting the recor
 
 test("return to paper is refused while any exchange size is open or unread", () => {
   const now = 5_000;
-  const open = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [-2] });
+  const resting = { orderBook: "empty" as const, executionInFlight: false };
+  const open = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [-2], ...resting });
   assert.equal(open.ok, false);
   if (!open.ok) assert.match(open.error, /Management continues/);
-  const unread = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: null });
+  const unread = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: null, ...resting });
   assert.equal(unread.ok, false);
-  const flat = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [] });
+  const flat = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [], ...resting });
   assert.equal(flat.ok, true);
-  const early = releaseToPaperDecision({ now, killedAt: null, expiresAt: now + TRIAL_MS, exchangeSizes: [] });
+  const early = releaseToPaperDecision({ now, killedAt: null, expiresAt: now + TRIAL_MS, exchangeSizes: [], ...resting });
   assert.equal(early.ok, false);
+  const working = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [], orderBook: "open", executionInFlight: false });
+  assert.equal(working.ok, false);
+  if (!working.ok) assert.match(working.error, /Resting orders/);
+  const ordersUnknown = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [], orderBook: "unknown", executionInFlight: false });
+  assert.equal(ordersUnknown.ok, false);
+  const busy = releaseToPaperDecision({ now, killedAt: now, expiresAt: now - 1, exchangeSizes: [], orderBook: "empty", executionInFlight: true });
+  assert.equal(busy.ok, false);
+  if (!busy.ok) assert.match(busy.error, /in flight/);
 });
 
 test("entry partially filled is stopped only for the fill, and a rejected stop then closes that size", async () => {
@@ -281,6 +291,10 @@ test("a stop that is missing on the first read and present on the next is not cl
     if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET") return ok(null);
     if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
     if (call.body?.side === "sell") return ok({ id: 7, size: call.body.size, unfilled_size: 0 });
+    if (call.path === "/v2/positions" && call.method === "GET") {
+      const qty = Number(book.calls.find((item) => item.body?.side === "sell")?.body?.size ?? 0);
+      return ok({ size: qty > 0 ? -qty : 0, product_id: 27, product_symbol: "BTCUSD", entry_price: "10", mark_price: "10" });
+    }
     if (call.body?.stop_order_type === "stop_loss_order") return ok({ id: 8 });
     if (call.path === "/v2/orders" && call.method === "GET") {
       orderReads += 1;
@@ -633,7 +647,7 @@ test("return to paper treats only an explicit position list as flat", () => {
   assert.equal(empty.ok, true);
   if (empty.ok) {
     assert.deepEqual(empty.sizes, []);
-    assert.equal(releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: empty.sizes }).ok, true);
+    assert.equal(releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: empty.sizes, orderBook: "empty", executionInFlight: false }).ok, true);
   }
   assert.equal(readMarginedBook([]).ok, true);
 
@@ -652,7 +666,7 @@ test("return to paper treats only an explicit position list as flat", () => {
   assert.equal(mixed.ok, false);
   for (const unread of [objectResult, missing, rejected, malformed, mixed]) {
     assert.equal(unread.ok, false);
-    const decision = releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: null });
+    const decision = releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: null, orderBook: "unknown", executionInFlight: false });
     assert.equal(decision.ok, false);
     if (!decision.ok) assert.match(decision.error, /not applied/);
   }
@@ -660,7 +674,7 @@ test("return to paper treats only an explicit position list as flat", () => {
   assert.equal(open.ok, true);
   if (open.ok) {
     assert.deepEqual(open.sizes, [-4]);
-    const decision = releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: open.sizes });
+    const decision = releaseToPaperDecision({ now: 5_000, killedAt: 5_000, expiresAt: 4_000, exchangeSizes: open.sizes, orderBook: "empty", executionInFlight: false });
     assert.equal(decision.ok, false);
   }
 });
@@ -799,6 +813,176 @@ test("an unknown first order read stays unknown when the second read is an empty
   assert.match(report.alert ?? "", /[Hh]uman intervention/);
   assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc"), false);
   assert.equal(book.calls.filter((call) => call.body?.stop_order_type === "stop_loss_order").length, 1);
+});
+
+test("kill and entry cannot overlap, and a latched kill does not send an entry", async () => {
+  let releaseFirst: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let secondStarted = false;
+  const first = withLiveLock(async () => {
+    beginLiveExecution();
+    await gate;
+    endLiveExecution();
+  });
+  await Promise.resolve();
+  assert.equal(liveExecutionInFlight(), true);
+  const second = withLiveLock(async () => {
+    secondStarted = true;
+    assert.equal(liveExecutionInFlight(), false);
+  });
+  await Promise.resolve();
+  assert.equal(secondStarted, false);
+  releaseFirst?.();
+  await Promise.all([first, second]);
+  assert.equal(secondStarted, true);
+
+  const flat = scripted((call) => {
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return ok([]);
+    if (call.path === "/v2/positions") return ok({ size: 0 });
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.body?.side === "sell") throw new Error("entry posted after kill");
+    return undefined;
+  });
+  const heldOff = await runLiveSession(flat.exchange, intent({ killLatched: async () => true }));
+  assert.equal(heldOff.status, "killed");
+  assert.equal(heldOff.positionSize, 0);
+  assert.equal(flat.calls.some((call) => call.body?.side === "sell"), false);
+
+  const filled = scripted((call) => {
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return ok([]);
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "10" });
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.body?.side === "sell") throw new Error("entry posted after kill");
+    if (call.body?.time_in_force === "ioc") return ok({ id: 9 });
+    return undefined;
+  });
+  const reconciled = await runLiveSession(filled.exchange, intent({ killLatched: async () => true }));
+  assert.notEqual(reconciled.status, "protected");
+  assert.notEqual(reconciled.status, "flattened");
+  assert.equal(reconciled.positionSize, -4);
+  assert.equal(filled.calls.some((call) => call.body?.side === "sell"), false);
+  assert.equal(filled.calls.some((call) => call.body?.time_in_force === "ioc"), true);
+});
+
+test("a missing unfilled size is not a full fill, and the stop uses the position read", async () => {
+  let stopSize = 0;
+  const missing = scripted((call) => {
+    if (call.path === "/v2/positions/margined" || (call.path === "/v2/orders" && call.method === "GET")) return ok([]);
+    if (call.path.startsWith("/v2/orders/client_order_id/")) return ok(null);
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.body?.side === "sell") return ok({ id: 7, size: call.body.size });
+    if (call.path === "/v2/positions") return ok(null);
+    return undefined;
+  });
+  const unknown = await runLiveSession(missing.exchange, intent({ takeProfitUsd: null }));
+  assert.equal(unknown.status, "unprotected");
+  assert.equal(unknown.positionConfirmed, false);
+  assert.match(unknown.alert ?? "", /[Mm]anual intervention|CRITICAL/);
+  assert.equal(missing.calls.some((call) => call.body?.stop_order_type === "stop_loss_order"), false);
+
+  const partial = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path.startsWith("/v2/orders/client_order_id/")) return ok(null);
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.body?.side === "sell") return ok({ id: 7, size: 100, unfilled_size: 96 });
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "10" });
+    if (call.body?.stop_order_type === "stop_loss_order") {
+      stopSize = Number(call.body.size);
+      return ok({ id: 8 });
+    }
+    if (call.path === "/v2/orders" && call.method === "GET") return ok(stopSize ? [pendingStop(stopSize)] : []);
+    return undefined;
+  });
+  const opened = await runLiveSession(partial.exchange, intent({ takeProfitUsd: null }));
+  assert.equal(opened.status, "protected");
+  assert.equal(opened.positionSize, -4);
+  assert.equal(stopSize, 4);
+});
+
+test("an unreadable order book leaves kill latched and the next readable cycle retries", async () => {
+  const blocked = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([brokenOrder]);
+    return undefined;
+  });
+  const first = await runLiveSession(blocked.exchange, intent({ kill: true }));
+  assert.equal(first.status, "kill-latched");
+  assert.equal(first.alert, KILL_BOOK_UNREADABLE);
+  assert.equal(first.error, KILL_BOOK_UNREADABLE);
+  assert.notEqual(first.status, "flattened");
+  assert.notEqual(first.status, "protected");
+  assert.equal(blocked.calls.some((call) => call.method === "POST"), false);
+
+  const truncated = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok(Array.from({ length: 100 }, () => pendingStop(4)));
+    return undefined;
+  });
+  const page = await runLiveSession(truncated.exchange, intent({ kill: true }));
+  assert.equal(page.alert, KILL_BOOK_UNREADABLE);
+  assert.equal(truncated.calls.some((call) => call.method === "POST"), false);
+
+  const retry = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    if (call.path === "/v2/positions") return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100", mark_price: "101" });
+    if (call.body?.time_in_force === "ioc") return ok({ id: 3 });
+    return undefined;
+  });
+  const again = await runLiveSession(retry.exchange, intent({ kill: true }));
+  assert.equal(again.status, "unprotected");
+  assert.equal(retry.calls.some((call) => call.body?.time_in_force === "ioc"), true);
+  assert.notEqual(again.status, "flattened");
+});
+
+test("a stale protected pass is unconfirmed and a fresh one is not", () => {
+  const now = Date.parse("2026-12-07T12:00:00.000Z");
+  const fresh = presentExecution(
+    [
+      {
+        kind: "live-pass",
+        at: new Date(now - 30_000).toISOString(),
+        payload: { status: "protected", positionSymbol: "BTCUSD", positionSize: -4, positionConfirmed: true },
+      },
+    ],
+    { now, staleAfterMs: 150_000, heartbeatAt: new Date(now - 10_000).toISOString() },
+  );
+  assert.equal(fresh.positionStatus, "open");
+  assert.equal(fresh.stopConfirmed, true);
+  assert.equal(fresh.manualIntervention, false);
+
+  const old = presentExecution(
+    [
+      {
+        kind: "live-pass",
+        at: new Date(now - 10 * 60_000).toISOString(),
+        payload: { status: "protected", positionSymbol: "BTCUSD", positionSize: -4, positionConfirmed: true },
+      },
+    ],
+    { now, staleAfterMs: 150_000, heartbeatAt: new Date(now).toISOString() },
+  );
+  assert.equal(old.positionStatus, "unconfirmed");
+  assert.equal(old.stopConfirmed, false);
+  assert.equal(old.executionResult, "stale");
+  assert.equal(old.positionSize, null);
+  assert.equal(old.manualIntervention, true);
+  assert.match(old.alert ?? "", /UNCONFIRMED/);
+
+  const beat = presentExecution(
+    [
+      {
+        kind: "live-pass",
+        at: new Date(now - 5_000).toISOString(),
+        payload: { status: "protected", positionSymbol: "BTCUSD", positionSize: -4, positionConfirmed: true },
+      },
+    ],
+    { now, staleAfterMs: 150_000, heartbeatAt: null },
+  );
+  assert.equal(beat.positionStatus, "unconfirmed");
+  assert.equal(beat.stopConfirmed, false);
+  assert.equal(beat.manualIntervention, true);
 });
 
 

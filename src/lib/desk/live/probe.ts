@@ -31,10 +31,14 @@ export type ProbeReport = {
   methodsUsed: string[];
 };
 
-function unwrap(body: unknown): unknown {
-  if (!body || typeof body !== "object") return body;
-  const record = body as { success?: unknown; result?: unknown };
-  return "result" in record ? record.result : body;
+function readEnvelopeList(body: unknown, label: string): { ok: true; rows: unknown[] } | { ok: false; reason: string } {
+  if (Array.isArray(body)) return { ok: true, rows: body };
+  if (!body || typeof body !== "object") return { ok: false, reason: `${label} response was not a list.` };
+  const record = body as Record<string, unknown>;
+  if (record.success === false) return { ok: false, reason: `${label} read was rejected.` };
+  if (!("result" in record)) return { ok: false, reason: `${label} response has no result.` };
+  if (!Array.isArray(record.result)) return { ok: false, reason: `${label} result was not a list.` };
+  return { ok: true, rows: record.result };
 }
 
 function assetSymbol(value: unknown): string | null {
@@ -92,14 +96,31 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
     methodsUsed.push(`GET ${input.path}`);
     return exchange.call(input);
   };
-  const call = async (input: LiveCall) => unwrap(await raw(input));
-  const wallet = selectInrFuturesWallet(await call({ method: "GET", path: "/v2/wallet/balances" }));
-  const marginResolved =
-    "error" in wallet
-      ? { error: wallet.error }
-      : marginModeFromSubaccounts(await call({ method: "GET", path: ACCOUNT_MARGIN_PATH }), wallet.userId);
-  const marginMode = "marginMode" in marginResolved ? marginResolved.marginMode : null;
-  const marginError = "error" in marginResolved ? marginResolved.error : null;
+  const call = async (input: LiveCall) => {
+    const body = await raw(input);
+    if (!body || typeof body !== "object") return body;
+    const record = body as { result?: unknown };
+    return "result" in record ? record.result : body;
+  };
+  const walletList = readEnvelopeList(await raw({ method: "GET", path: "/v2/wallet/balances" }), "Wallet");
+  let walletError: string | null = null;
+  const wallet = walletList.ok ? selectInrFuturesWallet(walletList.rows) : null;
+  if (!walletList.ok) walletError = walletList.reason;
+  else if (wallet && "error" in wallet) walletError = wallet.error;
+  const walletRow = wallet && !("error" in wallet) ? wallet : null;
+  let marginMode: string | null = null;
+  let marginError: string | null = null;
+  if (walletRow) {
+    const marginList = readEnvelopeList(await raw({ method: "GET", path: ACCOUNT_MARGIN_PATH }), "Margin");
+    if (!marginList.ok) marginError = marginList.reason;
+    else {
+      const resolvedMode = marginModeFromSubaccounts(marginList.rows, walletRow.userId);
+      if ("marginMode" in resolvedMode) marginMode = resolvedMode.marginMode;
+      else marginError = resolvedMode.error;
+    }
+  } else {
+    marginError = walletError;
+  }
   const positionBook = readMarginedBook(await raw({ method: "GET", path: "/v2/positions/margined" }));
   const orderBook = readOrderBook(await raw({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }));
   const positionRows = positionBook.ok ? positionBook.positions : [];
@@ -129,17 +150,16 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
     if (lev && typeof lev === "object" && "leverage" in lev) leverage = String((lev as { leverage: unknown }).leverage);
   }
   const ready = accountReadyForNewEntry({ marginMode, positions: positionRows, orders: orderRows });
-  const walletError = "error" in wallet ? wallet.error : null;
   return {
     readOnly: true,
-    suitable: bookError == null && ready.ok && walletError == null,
-    reason: bookError ?? marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
+    suitable: bookError == null && walletError == null && ready.ok,
+    reason: bookError ?? walletError ?? marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
     marginMode,
     positionCount: positionRows.length,
     orderCount: orderRows.length,
-    walletAvailableInr: "error" in wallet ? null : wallet.available,
-    walletTotalInr: "error" in wallet ? null : wallet.total,
-    walletUnitNote: "error" in wallet ? null : wallet.unitNote,
+    walletAvailableInr: walletRow ? walletRow.available : null,
+    walletTotalInr: walletRow ? walletRow.total : null,
+    walletUnitNote: walletRow ? walletRow.unitNote : null,
     leverage,
     product,
     host: INDIA_API_ORIGIN,

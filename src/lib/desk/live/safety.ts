@@ -90,7 +90,15 @@ export function releaseToPaperDecision(input: {
   killedAt: number | null;
   expiresAt: number;
   exchangeSizes: readonly number[] | null;
+  orderBook: "empty" | "open" | "unknown";
+  executionInFlight: boolean;
 }): { ok: true } | { ok: false; error: string } {
+  if (input.executionInFlight) {
+    return {
+      ok: false,
+      error: "A live execution is in flight. Return to paper was not applied. Management continues.",
+    };
+  }
   if (input.exchangeSizes == null) {
     return {
       ok: false,
@@ -102,6 +110,12 @@ export function releaseToPaperDecision(input: {
     return {
       ok: false,
       error: `Exchange still shows open size ${open.join(", ")}. Return to paper was not applied. Management continues.`,
+    };
+  }
+  if (input.orderBook !== "empty") {
+    return {
+      ok: false,
+      error: "Resting orders are not a confirmed empty list. Return to paper was not applied. Management continues.",
     };
   }
   if (input.killedAt == null && input.now < input.expiresAt) {
@@ -160,8 +174,13 @@ export function exchangeConfirmed(payload: Record<string, unknown>): boolean {
 /**
  * The newest live-pass or live-error wins. A later error hides a stale success
  * without deleting it. Flat and protected are never inferred from an older row.
+ * A pass older than the cycle budget, or a stale worker heartbeat, is not a
+ * current protected position.
  */
-export function presentExecution(rows: Array<StoredAudit | null>): ExecutionView {
+export function presentExecution(
+  rows: Array<StoredAudit | null>,
+  clock?: { now: number; staleAfterMs: number; heartbeatAt?: string | null },
+): ExecutionView {
   const relevant = rows.filter((row): row is StoredAudit => row != null && (row.kind === "live-pass" || row.kind === "live-error"));
   relevant.sort((a, b) => {
     if (a.at === b.at) return a.kind === "live-error" ? -1 : 1;
@@ -211,9 +230,10 @@ export function presentExecution(rows: Array<StoredAudit | null>): ExecutionView
   const manualIntervention =
     !confirmed ||
     status === "unprotected" ||
+    status === "kill-latched" ||
     (positionStatus === "open" && !stopConfirmed) ||
-    /CRITICAL|UNPROTECTED/.test(alert ?? "");
-  return {
+    /CRITICAL|UNPROTECTED|KILL LATCHED/.test(alert ?? "");
+  const view: ExecutionView = {
     executionAt: latest.at,
     executionResult: status,
     lastError: textOrNull(payload.error),
@@ -226,4 +246,43 @@ export function presentExecution(rows: Array<StoredAudit | null>): ExecutionView
     usePassFields: true,
     pass: payload,
   };
+  if (clock && executionClockIsStale(latest.at, clock)) {
+    return {
+      ...view,
+      executionResult: "stale",
+      lastError: textOrNull(payload.error) ?? "Last exchange-confirmed pass is older than the cycle budget.",
+      positionStatus: "unconfirmed",
+      stopConfirmed: false,
+      positionSymbol: null,
+      positionSize: null,
+      manualIntervention: true,
+      alert: "STALE: last exchange-confirmed pass is older than the cycle budget. Position is UNCONFIRMED. Manual intervention required.",
+      usePassFields: false,
+      pass: null,
+    };
+  }
+  if (status === "kill-latched" && view.positionStatus === "flat") {
+    return { ...view, positionStatus: "unconfirmed", stopConfirmed: false, manualIntervention: true };
+  }
+  return view;
+}
+
+function executionClockIsStale(
+  executionAt: string,
+  clock: { now: number; staleAfterMs: number; heartbeatAt?: string | null },
+): boolean {
+  const executionAge = ageOf(executionAt, clock.now);
+  if (executionAge == null || executionAge > clock.staleAfterMs) return true;
+  if ("heartbeatAt" in clock) {
+    const beat = ageOf(clock.heartbeatAt ?? null, clock.now);
+    if (beat == null || beat > clock.staleAfterMs) return true;
+  }
+  return false;
+}
+
+function ageOf(iso: string | null, now: number): number | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.max(0, now - parsed);
 }

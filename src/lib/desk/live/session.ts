@@ -19,6 +19,7 @@ import { selectInrFuturesWallet, type FuturesWallet } from "./wallet.ts";
 
 export const ORDER_LIST_QUERY = "states=open,pending&page_size=100";
 export const KILL_ATTEMPTS = 3;
+export const KILL_BOOK_UNREADABLE = "KILL LATCHED — CLOSE NOT SENT — ORDER BOOK UNREADABLE";
 
 export type LiveCall = {
   method: "GET" | "POST" | "PUT";
@@ -65,6 +66,8 @@ export type LiveIntent = {
   maxQty: number | null;
   riskApproved: boolean;
   riskApprovedQty: number;
+  /** Re-read immediately before an entry POST. True means kill or release won. */
+  killLatched?: () => Promise<boolean>;
 };
 
 export type LiveReport = {
@@ -115,13 +118,15 @@ function priceString(value: number, tick: number | null): string {
   return snapped.toFixed(places).replace(/\.?0+$/, "");
 }
 
-function filledQty(order: unknown): number {
-  if (!order || typeof order !== "object") return 0;
-  const row = order as { size?: unknown; unfilled_size?: unknown };
+function filledQty(order: unknown): number | "unknown" {
+  if (!order || typeof order !== "object" || Array.isArray(order)) return "unknown";
+  const row = order as Record<string, unknown>;
+  if (!("size" in row) || !("unfilled_size" in row)) return "unknown";
   const size = Number(row.size);
-  const unfilled = Number(row.unfilled_size ?? 0);
-  if (!Number.isFinite(size)) return 0;
-  return Math.max(0, size - (Number.isFinite(unfilled) ? unfilled : 0));
+  const unfilled = Number(row.unfilled_size);
+  if (!Number.isFinite(size) || !Number.isFinite(unfilled)) return "unknown";
+  if (size < 0 || unfilled < 0 || unfilled > size + 1e-9) return "unknown";
+  return Math.max(0, size - unfilled);
 }
 
 function openLoss(
@@ -302,25 +307,37 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   else if (loss.measured && loss.breached) {
     bookAlert = `DAILY LOSS: INR wallet total is down ${loss.lossInr.toFixed(2)} since arm (limit ${loss.limitInr.toFixed(2)}). No new entry.`;
   }
-  if (orderBook == null || !orderBook.ok) {
+  if (orderBook == null || !orderBook.ok || orderBook.truncated) {
     const open = positions.find((position) => position.size !== 0) ?? null;
-    const reason = orderBook && !orderBook.ok ? orderBook.reason : "Open orders could not be read.";
-    return report({
-      status: open ? "unprotected" : "blocked",
-      error: `${reason} No new entry, stop, or close was sent.`,
-      alert: open
-        ? `UNPROTECTED: order book is unknown. Remaining size ${open.size}. CRITICAL: human intervention required. No stop or close was sent. The next cycle will retry.`
-        : "CRITICAL: order book is unknown. No new entry was sent. Human intervention required.",
-      walletAvailableInr: availableInr,
-      marginMode,
-      position: open,
-      positionSize: open ? open.size : 0,
-      positionSymbol: open?.symbol ?? null,
-      positionConfirmed: true,
-    });
-  }
-  if (orderBook.truncated) {
-    const open = positions.find((position) => position.size !== 0) ?? null;
+    if (intent.kill) {
+      return report({
+        status: "kill-latched",
+        error: KILL_BOOK_UNREADABLE,
+        alert: KILL_BOOK_UNREADABLE,
+        walletAvailableInr: availableInr,
+        marginMode,
+        position: open,
+        positionSize: open ? open.size : null,
+        positionSymbol: open?.symbol ?? null,
+        positionConfirmed: Boolean(open),
+      });
+    }
+    if (orderBook == null || !orderBook.ok) {
+      const reason = orderBook && !orderBook.ok ? orderBook.reason : "Open orders could not be read.";
+      return report({
+        status: open ? "unprotected" : "blocked",
+        error: `${reason} No new entry, stop, or close was sent.`,
+        alert: open
+          ? `UNPROTECTED: order book is unknown. Remaining size ${open.size}. CRITICAL: human intervention required. No stop or close was sent. The next cycle will retry.`
+          : "CRITICAL: order book is unknown. No new entry was sent. Human intervention required.",
+        walletAvailableInr: availableInr,
+        marginMode,
+        position: open,
+        positionSize: open ? open.size : 0,
+        positionSymbol: open?.symbol ?? null,
+        positionConfirmed: true,
+      });
+    }
     return report({
       status: open ? "unprotected" : "blocked",
       error: "Open-order page returned 100 rows. Refusing to enter, flatten, or call a stop confirmed.",
@@ -347,15 +364,6 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       return { ok: true, truncated: book.truncated, orders: book.orders };
     } catch {
       return { ok: false, truncated: false, orders: [] };
-    }
-  };
-
-  const readSigned = async (productId: number): Promise<number | "unknown"> => {
-    try {
-      const size = signedSize(await call({ method: "GET", path: "/v2/positions", query: `product_id=${productId}` }));
-      return size == null ? "unknown" : size;
-    } catch {
-      return "unknown";
     }
   };
 
@@ -719,6 +727,84 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     });
   }
 
+  let killedNow = false;
+  if (intent.killLatched) {
+    try {
+      killedNow = await intent.killLatched();
+    } catch {
+      return report({
+        status: "unconfirmed",
+        error: "Kill state could not be re-read. No entry was sent.",
+        alert: "CRITICAL: kill state is unknown. No entry was sent. Manual intervention required.",
+        positionConfirmed: false,
+        positionSize: null,
+        positionSymbol: intent.symbol,
+        walletAvailableInr: availableInr,
+        marginMode,
+        leverage: sized.leverage,
+      });
+    }
+  }
+  if (killedNow) {
+    const exposure = await readExposure(productId);
+    if (exposure === "unknown") {
+      return report({
+        status: "unconfirmed",
+        error: "Kill latched before entry. Exposure could not be re-read. No entry was sent.",
+        alert: "CRITICAL: kill latched. Entry was not sent. Position is unconfirmed. Manual intervention required.",
+        positionConfirmed: false,
+        positionSize: null,
+        positionSymbol: intent.symbol,
+        walletAvailableInr: availableInr,
+        marginMode,
+        leverage: sized.leverage,
+      });
+    }
+    if (exposure === "flat") {
+      return report({
+        status: "killed",
+        error: "Kill latched before entry. No entry was sent. Exchange exposure was flat.",
+        positionConfirmed: true,
+        positionSize: 0,
+        positionSymbol: intent.symbol,
+        walletAvailableInr: availableInr,
+        marginMode,
+        leverage: sized.leverage,
+      });
+    }
+    const lived: ExchangePosition = {
+      productId,
+      symbol: intent.symbol,
+      size: exposure.size,
+      marginMode: marginMode ?? "",
+      entryPrice: exposure.entry ?? intent.entryUsd,
+      markPrice: exposure.mark,
+      contractValue: intent.contractValue,
+      realizedPnl: 0,
+      unrealizedPnl: 0,
+      realizedFunding: 0,
+    };
+    if (exposure.size > 0) {
+      return report({
+        status: "unprotected",
+        error: "Kill latched before entry. Exchange shows a long. No order was sent.",
+        alert: `UNPROTECTED: kill latched. Remaining size ${exposure.size}. CRITICAL: human intervention required.`,
+        position: lived,
+        positionSize: exposure.size,
+        positionSymbol: intent.symbol,
+        positionConfirmed: true,
+        walletAvailableInr: availableInr,
+        marginMode,
+        leverage: sized.leverage,
+      });
+    }
+    return closeReport(
+      lived,
+      "Kill latched before entry. A short was already visible and was then confirmed flat.",
+      "Kill latched before entry. A short was already visible and is still open.",
+    );
+  }
+
   const sellLimit = intent.entryUsd * (1 - intent.slippageBps / 10_000);
   let entryBody: unknown = null;
   let entryThrew = false;
@@ -736,44 +822,69 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   } catch {
     entryThrew = true;
   }
-  let got = filledQty(entryBody);
-  if (got < 1 || entryThrew) {
-    const size = await readSigned(productId);
-    if (size === "unknown") {
+  const acknowledged = entryThrew ? "unknown" : filledQty(entryBody);
+  const exposure = await readExposure(productId);
+  if (exposure === "unknown") {
+    return report({
+      status: "unprotected",
+      error: "Entry acknowledgement was incomplete and the position could not be re-read. No stop and no second entry were sent.",
+      alert: "CRITICAL: entry outcome is unknown. Human intervention required. No duplicate order was sent.",
+      positionConfirmed: false,
+      positionSymbol: intent.symbol,
+      positionSize: null,
+      walletAvailableInr: availableInr,
+      marginMode,
+      leverage: sized.leverage,
+    });
+  }
+  if (exposure === "flat") {
+    if (acknowledged !== "unknown" && acknowledged >= 1) {
       return report({
-        status: "unprotected",
-        error: "Entry acknowledgement was missing and the position could not be re-read. No second entry was sent.",
-        alert: "CRITICAL: entry outcome is unknown. Human intervention required. No duplicate order was sent.",
+        status: "unconfirmed",
+        error: "Entry acknowledgement reported a fill but the position read was flat. No stop was sent.",
+        alert: "CRITICAL: entry fill and position read disagree. Manual intervention required. No second entry was sent.",
         positionConfirmed: false,
+        positionSize: null,
         positionSymbol: intent.symbol,
         walletAvailableInr: availableInr,
         marginMode,
         leverage: sized.leverage,
       });
     }
-    if (size < 0) got = Math.abs(size);
-    else if (got < 1) {
-      return report({
-        status: "unfilled",
-        walletAvailableInr: availableInr,
-        marginMode,
-        marginInr: sized.marginInr,
-        notionalInr: sized.notionalInr,
-        plannedLossInr: sized.plannedLossInr,
-        leverage: sized.leverage,
-        feesInr: sized.feesInr,
-        fundingInr: sized.fundingInr,
-      });
-    }
+    return report({
+      status: "unfilled",
+      walletAvailableInr: availableInr,
+      marginMode,
+      marginInr: sized.marginInr,
+      notionalInr: sized.notionalInr,
+      plannedLossInr: sized.plannedLossInr,
+      leverage: sized.leverage,
+      feesInr: sized.feesInr,
+      fundingInr: sized.fundingInr,
+    });
   }
+  if (exposure.size > 0) {
+    return report({
+      status: "unprotected",
+      error: "Entry was followed by a long position. No protective buy was sent.",
+      alert: `UNPROTECTED: exchange size is ${exposure.size}. CRITICAL: human intervention required.`,
+      positionConfirmed: true,
+      positionSize: exposure.size,
+      positionSymbol: intent.symbol,
+      walletAvailableInr: availableInr,
+      marginMode,
+      leverage: sized.leverage,
+    });
+  }
+  const got = Math.abs(exposure.size);
 
   const filled: ExchangePosition = {
     productId,
     symbol: intent.symbol,
     size: -got,
     marginMode: "isolated",
-    entryPrice: intent.entryUsd,
-    markPrice: null,
+    entryPrice: exposure.entry ?? intent.entryUsd,
+    markPrice: exposure.mark,
     contractValue: intent.contractValue,
     realizedPnl: 0,
     unrealizedPnl: 0,

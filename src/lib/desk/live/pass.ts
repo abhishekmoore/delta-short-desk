@@ -3,7 +3,7 @@ import { feeBpsFromSpec, indexSpecs } from "../specs.ts";
 import type { DeskView } from "../types.ts";
 import { assessTrial, type TrialRow } from "./gate.ts";
 import { createDeltaExchange } from "./http.ts";
-import { auditLive, loadLastAudit } from "./persist.ts";
+import { auditLive, loadLastAudit, loadTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { entryAllowed } from "./safety.ts";
 import { runLiveSession, type LiveExchange, type LiveIntent, type LiveReport } from "./session.ts";
@@ -115,6 +115,10 @@ export async function maybeRunLive(
     maxQty: spec?.positionSizeLimit ?? proposal?.positionSizeLimit ?? null,
     riskApproved: allowEntry,
     riskApprovedQty: risk?.approvedQty ?? 0,
+    killLatched: async () => {
+      const row = await loadTrial();
+      return row == null || row.killedAt != null || row.releasedAt != null;
+    },
   };
   const openExchange = deps?.createExchange ?? createDeltaExchange;
   const exchange = openExchange({ apiBase: INDIA_API_ORIGIN, apiKey: key, apiSecret: secret });

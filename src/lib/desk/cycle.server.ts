@@ -10,17 +10,12 @@ import { indexSpecs } from "./specs.ts";
 import { clearHaltFlag, loadBook, loadRuntime, loadSnapshot, saveCycle } from "./store.ts";
 import { resolveConfig, type DeskView, type RuntimeSnapshot } from "./types.ts";
 import { coldView } from "./view.ts";
+import { beginLiveExecution, endLiveExecution, withLiveLock } from "./live/lock.ts";
 
-let chain: Promise<unknown> = Promise.resolve();
 let specCache: { at: number; rows: Record<string, unknown>[] } | null = null;
 
 function locked<T>(fn: () => Promise<T>): Promise<T> {
-  const run = chain.then(fn, fn);
-  chain = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+  return withLiveLock(fn);
 }
 
 export function readDesk(): Promise<DeskView> {
@@ -122,12 +117,15 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
     manageExchange: gate.manageExchange,
   });
   if (follow.runExchange && trial) {
+    beginLiveExecution();
     try {
       await maybeRunLive({ view, trial, now, blockNewEntries: follow.blockNewEntries });
     } catch (error) {
       await auditLive("live-error", {
         message: error instanceof Error ? error.message : "Live pass failed. No further order was sent by this cycle.",
       }).catch(() => undefined);
+    } finally {
+      endLiveExecution();
     }
   }
   return view;
