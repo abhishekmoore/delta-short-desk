@@ -323,15 +323,15 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     marginError = walletError;
   }
   const availableInr = wallet?.available ?? null;
+  const marked = openLoss(positions, intent.armedAvailableInr);
+  bookOpenPnl = marked.value;
   const loss = measureDailyLoss({
     armedAvailableInr: intent.armedAvailableInr,
     armedTotalInr: intent.armedTotalInr,
     currentTotalInr: wallet?.total ?? null,
+    openPnlInr: marked.value,
   });
   walletLossInr = loss.measured ? loss.lossInr : null;
-
-  const marked = openLoss(positions, intent.armedAvailableInr);
-  bookOpenPnl = marked.value;
   if (marked.alert) bookAlert = marked.alert;
   else if (loss.measured && loss.breached) {
     bookAlert = `DAILY LOSS: INR wallet total is down ${loss.lossInr.toFixed(2)} since arm (limit ${loss.limitInr.toFixed(2)}). No new entry.`;
