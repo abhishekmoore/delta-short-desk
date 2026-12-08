@@ -98,7 +98,10 @@ function scripted(handler: (call: LiveCall) => unknown | undefined) {
       async call(input: LiveCall) {
         calls.push(input);
         const custom = handler(input);
-        if (custom !== undefined) return { success: true, result: custom };
+        if (custom !== undefined) {
+          if (input.path === "/v2/wallet/transactions") return custom;
+          return { success: true, result: custom };
+        }
         if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
         if (input.path === "/v2/sub_accounts") {
           return {
