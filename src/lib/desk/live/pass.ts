@@ -92,6 +92,7 @@ export async function maybeRunLive(
     trialId: input.trial.id,
     entriesAllowed: gate.entriesAllowed && !input.blockNewEntries && marketOk,
     kill: input.trial.killedAt != null,
+    armedAt: input.trial.armedAt,
     armedAvailableInr: input.trial.armedAvailableInr,
     armedTotalInr: input.trial.armedTotalInr,
     heldSymbol,
