@@ -245,6 +245,7 @@ function managementIntent(token: ManagementToken, now: number, kill: boolean, da
     now,
     cycleBucket: Math.floor(now / 60_000),
     trialId: token.trialId,
+    armedAt: token.armedAt,
     entriesAllowed: false,
     kill,
     armedAvailableInr: token.armedAvailableInr,
