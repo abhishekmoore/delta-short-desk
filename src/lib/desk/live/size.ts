@@ -189,10 +189,11 @@ export function sizeIsolatedShort(input: {
  * is not the field that is compared.
  * https://guides.delta.exchange/delta-exchange-india-user-guide/account-setup/usd-inr-rate
  *
- * An open short can also be marked with the vanilla identity
+ * An open short is marked with the vanilla identity
  * pnl = signed_size * contract_value * (mark - entry), in the USD quote, times 85.
- * That figure is an alert only. If mark or contract value is missing, the open
- * loss is unmeasured and is not replaced with the unlabeled API fields.
+ * Negative open PnL is added to the realised wallet drawdown for the fixed trial
+ * loss cap. If mark or contract value is missing, the loss is unmeasured and the
+ * trial gate fails closed; unlabeled API PnL fields are not substituted.
  */
 export type DailyLoss =
   | { measured: true; breached: boolean; lossInr: number; limitInr: number; source: "inr-wallet-total" }
@@ -232,7 +233,7 @@ export function measureDailyLoss(input: {
   return { measured: true, breached: lossInr >= limitInr - 1e-9, lossInr, limitInr, source: "inr-wallet-total" };
 }
 
-/** USD-quote vanilla pnl converted at 85. Null when the inputs are not on the position. */
+/** USD-quote vanilla PnL converted at 85. Null when any required position input is missing. */
 export function vanillaOpenPnlInr(input: {
   size: number;
   contractValue: number | null;
