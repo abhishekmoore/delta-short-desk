@@ -93,6 +93,7 @@ export async function maybeRunLive(
     entriesAllowed: gate.entriesAllowed && !input.blockNewEntries && marketOk,
     kill: input.trial.killedAt != null,
     armedAt: input.trial.armedAt,
+    requireFreshPositionData: true,
     armedAvailableInr: input.trial.armedAvailableInr,
     armedTotalInr: input.trial.armedTotalInr,
     heldSymbol,
