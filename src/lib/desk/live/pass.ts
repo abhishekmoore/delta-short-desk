@@ -94,6 +94,7 @@ export async function maybeRunLive(
     kill: input.trial.killedAt != null,
     armedAt: input.trial.armedAt,
     requireFreshPositionData: true,
+    heldProductId: heldSpec?.productId ?? null,
     armedAvailableInr: input.trial.armedAvailableInr,
     armedTotalInr: input.trial.armedTotalInr,
     heldSymbol,
@@ -138,6 +139,7 @@ export async function maybeRunLive(
     const token = await readManagementToken(dir);
     if (token && token.trialId === input.trial.id && token.releasedAt == null) {
       intent.shortGeneration = token.shortGeneration;
+      if (token.productId != null) intent.heldProductId = token.productId;
       if (
         token.stopIntent &&
         token.productId != null &&
