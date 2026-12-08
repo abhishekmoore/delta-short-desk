@@ -1,6 +1,6 @@
 import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, TRIAL_MS, UNLOCK_VALUE, assessTrial, type TrialRow } from "./gate.ts";
 import { createDeltaExchange } from "./http.ts";
-import { auditLive, loadLastAudit, loadTrial, saveTrial } from "./persist.ts";
+import { auditLive, commitTrialTransition, loadLastAudit, loadTrial, saveTrial, type LeaseExpectation } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { readMarginedBook, readOrderBook } from "./reconcile.ts";
 import { presentExecution, releaseToPaperDecision } from "./safety.ts";
@@ -8,6 +8,7 @@ import { probeAccount, type ProbeReport } from "./probe.ts";
 import { ORDER_LIST_QUERY, type LiveExchange } from "./session.ts";
 import { liveExecutionInFlight, withLiveLock } from "./lock.ts";
 import { loadRuntime } from "../store.ts";
+import type { Sql } from "@/lib/db";
 import { resolveConfig } from "../types.ts";
 import { peekDeskMonitor, renewAdminLease, setDeskMonitor, currentLeaseEpoch } from "./authority.ts";
 import { runOutageManagement } from "./outage.ts";
@@ -173,6 +174,8 @@ type ArmIo = {
   renewAdminLease?: () => Promise<boolean>;
   panel?: (now: number) => Promise<LivePanel>;
   readExchangeBook?: () => Promise<{ sizes: number[] | null; orderBook: "empty" | "open" | "unknown" }>;
+  /** Production omits this. Tests pass the PostgreSQL handle used for the atomic transition. */
+  sql?: Sql;
 };
 
 function refuseArmed(existing: TrialRow | null, now: number): void {
@@ -209,6 +212,22 @@ async function assertAdminLease(renew: () => Promise<boolean>): Promise<void> {
   if (!held) throw new Error("Worker lease was lost. Nothing was sent.");
 }
 
+function usesMemoryTrial(io?: ArmIo): boolean {
+  return Boolean(io?.saveTrial || io?.loadTrial);
+}
+
+/** Shape check only. The database renew happens inside commitTrialTransition. */
+function requireAdminLease(): LeaseExpectation {
+  const owner = process.env.SHORTLINE_LEASE_OWNER?.trim() ?? "";
+  const epoch = currentLeaseEpoch();
+  if ((owner && epoch == null) || (!owner && epoch != null)) {
+    throw new Error("Worker lease was lost. Nothing was sent.");
+  }
+  if (!owner || epoch == null) return { required: false };
+  const ttlMs = Math.max(resolveConfig(process.env).cycleIntervalMs * 3, 90_000);
+  return { required: true, owner, epoch, ttlMs };
+}
+
 /** Manual only. Process start loads a saved trial if one exists. It never creates one. */
 export async function armLiveTrial(confirm: string, now = Date.now(), io?: ArmIo): Promise<LivePanel> {
   if (confirm !== ARM_PHRASE) throw new Error("Type ARM LIVE TRIAL to arm. Nothing was sent.");
@@ -222,6 +241,7 @@ export async function armLiveTrial(confirm: string, now = Date.now(), io?: ArmIo
 }
 
 async function armLiveTrialLocked(now: number, apiKey: string, apiSecret: string, io?: ArmIo): Promise<LivePanel> {
+  if (!usesMemoryTrial(io)) return armLiveTrialAtomic(now, apiKey, apiSecret, io);
   const load = io?.loadTrial ?? loadTrial;
   const save = io?.saveTrial ?? saveTrial;
   const audit = io?.auditLive ?? auditLive;
@@ -256,13 +276,41 @@ async function armLiveTrialLocked(now: number, apiKey: string, apiSecret: string
   return panel(now);
 }
 
+async function armLiveTrialAtomic(now: number, apiKey: string, apiSecret: string, io?: ArmIo): Promise<LivePanel> {
+  const audit = io?.auditLive ?? auditLive;
+  const probeFor = io?.probeAccount ?? probeAccount;
+  const panel = io?.panel ?? livePanel;
+  requireAdminLease();
+  const snapshot = await loadTrial(io?.sql);
+  refuseArmed(snapshot, now);
+  const exchange = io?.exchange ?? createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
+  const probe = await probeFor(exchange, null);
+  if (!probe.suitable || probe.walletAvailableInr == null) {
+    throw new Error(`${probe.reason} Nothing was sent.`);
+  }
+  const lease = requireAdminLease();
+  const trial: TrialRow = {
+    id: "current",
+    armedAt: now,
+    expiresAt: now + TRIAL_MS,
+    killedAt: null,
+    releasedAt: null,
+    armedAvailableInr: probe.walletAvailableInr,
+    armedTotalInr: probe.walletTotalInr,
+  };
+  await commitTrialTransition({ kind: "arm", expected: snapshot, next: trial, now }, lease, undefined, io?.sql);
+  await audit("arm", { expiresAt: new Date(trial.expiresAt).toISOString(), availableInr: probe.walletAvailableInr });
+  return panel(now);
+}
+
 export async function killLiveTrial(confirm: string, now = Date.now(), io?: ArmIo): Promise<LivePanel> {
   return withLiveLock(() => killLiveTrialLocked(confirm, now, io));
 }
 
 async function killLiveTrialLocked(confirm: string, now: number, io?: ArmIo): Promise<LivePanel> {
   if (confirm !== KILL_PHRASE) throw new Error("Type KILL LIVE to stop. Nothing was sent.");
-  const load = io?.loadTrial ?? loadTrial;
+  const memory = usesMemoryTrial(io);
+  const load = memory ? (io?.loadTrial ?? loadTrial) : () => loadTrial(io?.sql);
   const save = io?.saveTrial ?? saveTrial;
   const audit = io?.auditLive ?? auditLive;
   const panel = io?.panel ?? livePanel;
@@ -273,8 +321,15 @@ async function killLiveTrialLocked(confirm: string, now: number, io?: ArmIo): Pr
   } catch {
     trialLoaded = false;
   }
-  if (trialLoaded) await assertAdminLease(io?.renewAdminLease ?? renewAdminLease);
-  if (trialLoaded) {
+  if (trialLoaded && memory) await assertAdminLease(io?.renewAdminLease ?? renewAdminLease);
+  if (trialLoaded && !memory) {
+    const lease = requireAdminLease();
+    if (!trial || trial.releasedAt != null) throw new Error("No live trial is armed.");
+    await commitTrialTransition({ kind: "kill", expected: trial, at: now }, lease, undefined, io?.sql);
+    await audit("kill", { at: new Date(now).toISOString() }).catch(() => {
+      setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. The kill latch was still written." });
+    });
+  } else if (trialLoaded) {
     if (!trial || trial.releasedAt != null) throw new Error("No live trial is armed.");
     await save({ ...trial, killedAt: now });
     await audit("kill", { at: new Date(now).toISOString() }).catch(() => {
@@ -331,7 +386,8 @@ export async function returnToPaper(confirm: string, now = Date.now(), io?: ArmI
 
 async function returnToPaperLocked(confirm: string, now: number, io?: ArmIo): Promise<LivePanel> {
   if (confirm !== PAPER_PHRASE) throw new Error("Type RETURN TO PAPER. Nothing was sent.");
-  const load = io?.loadTrial ?? loadTrial;
+  const memory = usesMemoryTrial(io);
+  const load = memory ? (io?.loadTrial ?? loadTrial) : () => loadTrial(io?.sql);
   const save = io?.saveTrial ?? saveTrial;
   const audit = io?.auditLive ?? auditLive;
   const panel = io?.panel ?? livePanel;
@@ -341,7 +397,8 @@ async function returnToPaperLocked(confirm: string, now: number, io?: ArmIo): Pr
   } catch {
     throw new Error("Database unavailable. Return to paper was not applied. Management continues.");
   }
-  await assertAdminLease(io?.renewAdminLease ?? renewAdminLease);
+  if (memory) await assertAdminLease(io?.renewAdminLease ?? renewAdminLease);
+  else requireAdminLease();
   if (!trial || trial.releasedAt != null) return panel(now);
   const dir = stateDirFromEnv();
   const token = dir && managementLockHeld() ? await readManagementToken(dir) : null;
@@ -380,13 +437,21 @@ async function returnToPaperLocked(confirm: string, now: number, io?: ArmIo): Pr
     executionInFlight: liveExecutionInFlight(),
   });
   if (!decision.ok) throw new Error(decision.error);
-  if (dir && managementLockHeld()) {
-    const current = token ?? (await readManagementToken(dir));
-    if (current && !(await writeManagementToken(dir, { ...current, releasedAt: now }))) {
-      throw new Error("Management token was not updated. Return to paper was not applied.");
+  const writeToken = async () => {
+    if (dir && managementLockHeld()) {
+      const current = token ?? (await readManagementToken(dir));
+      if (current && !(await writeManagementToken(dir, { ...current, releasedAt: now }))) {
+        throw new Error("Management token was not updated. Return to paper was not applied.");
+      }
     }
+  };
+  if (memory) {
+    await writeToken();
+    await save({ ...trial, releasedAt: now });
+  } else {
+    await commitTrialTransition({ kind: "paper", expected: trial, at: now }, requireAdminLease(), undefined, io?.sql);
+    await writeToken();
   }
-  await save({ ...trial, releasedAt: now });
   await audit("paper", { at: new Date(now).toISOString() }).catch(() => {
     setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. Paper release was still written." });
   });
