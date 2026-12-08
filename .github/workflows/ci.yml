@@ -5,9 +5,11 @@ on:
     branches:
       - main
       - live-safety-patch
+      - feat/delta-live-adapter-foundation
   pull_request:
     branches:
       - main
+      - live-safety-patch
   workflow_dispatch:
 
 permissions:
