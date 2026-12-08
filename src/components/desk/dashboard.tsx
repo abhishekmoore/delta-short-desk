@@ -252,7 +252,7 @@ export function DeskDashboard({
               void readLiveAccount()
                 .then((probe) => {
                   setAccountNote(
-                    `${probe.host}. ${probe.suitable ? "Suitable" : "Not suitable"}. ${probe.reason} Mode ${probe.marginMode ?? "unread"}. Positions ${probe.positionCount}. Orders ${probe.orderCount}. Leverage ${probe.leverage ?? "unread"}. Product ${probe.product?.symbol ?? "none"} ${probe.product?.settlingAsset ?? "—"}/${probe.product?.quotingAsset ?? "—"} ${probe.product?.contractValue ?? ""}.`.trim(),
+                    `${probe.host}. ${probe.suitable ? "Suitable" : "Not suitable"}. ${probe.reason} Wallet user ${probe.walletUserId ?? "unread"}. Sub-accounts returned ${probe.marginAccounts.length}: ${probe.marginAccounts.map((account) => `id=${account.id ?? "unread"}, sub=${account.isSubAccount ?? "unread"}, margin=${account.marginMode ?? "unread"}, walletMatch=${account.matchesWalletUserId}`).join(" | ") || "none"}. Mode ${probe.marginMode ?? "unread"}. Positions ${probe.positionCount}. Orders ${probe.orderCount}. Leverage ${probe.leverage ?? "unread"}. Product ${probe.product?.symbol ?? "none"} ${probe.product?.settlingAsset ?? "—"}/${probe.product?.quotingAsset ?? "—"} ${probe.product?.contractValue ?? ""}.`.trim(),
                   );
                   setLocalError(null);
                 })
