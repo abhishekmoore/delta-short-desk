@@ -392,6 +392,13 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   }
   const orders = orderBook.orders;
   const entryId = intent.symbol ? clientOrderId(intent.trialId, intent.symbol, intent.cycleBucket, "entry") : null;
+  const clientOrderIdForPosition = (position: { productId: number; symbol: string }): string =>
+    clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
+  const stopClientId = (position: { productId: number; symbol: string }): string =>
+    intent.shortGeneration != null && intent.shortGeneration > 0
+      ? stableStopClientId(intent.trialId, position.productId, intent.shortGeneration)
+      : clientOrderIdForPosition(position);
+
   const stopHint = (position: ExchangePosition): number | null => {
     if (intent.symbol === position.symbol && intent.stopUsd && intent.stopUsd > 0) return intent.stopUsd;
     if (intent.heldSymbol === position.symbol && intent.heldStopUsd && intent.heldStopUsd > 0) return intent.heldStopUsd;
@@ -464,13 +471,6 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       return false;
     }
   };
-
-  const clientOrderIdForPosition = (position: { productId: number; symbol: string }): string =>
-    clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
-  const stopClientId = (position: { productId: number; symbol: string }): string =>
-    intent.shortGeneration != null && intent.shortGeneration > 0
-      ? stableStopClientId(intent.trialId, position.productId, intent.shortGeneration)
-      : clientOrderIdForPosition(position);
 
   /**
    * Reduce-only limit IOC. Not a market order and not a liquidation.
