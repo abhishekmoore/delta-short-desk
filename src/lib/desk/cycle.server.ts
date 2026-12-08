@@ -4,7 +4,7 @@ import { emptyRuntime, assessHealth, isOperationalReason } from "./health.ts";
 import { assessTrial, type TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { auditLive, loadTrial } from "./live/persist.ts";
-import { liveFollowUp } from "./live/safety.ts";
+import { liveFollowUp, RELEASE_TOKEN_UNSAVED, releaseLeftTokenBehind } from "./live/safety.ts";
 import { freshAccount } from "./paper.ts";
 import { indexSpecs } from "./specs.ts";
 import { clearHaltFlag, loadBook, loadRuntime, loadSnapshot, saveCycle } from "./store.ts";
@@ -133,6 +133,14 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
   const dir = stateDirFromEnv();
   if (trial && trialLoaded && dir && managementLockHeld()) {
     const current = await readManagementToken(dir);
+    if (releaseLeftTokenBehind(trial, current)) {
+      setDeskMonitor({
+        manual: true,
+        observeOnly: true,
+        databaseUnavailable: false,
+        phrase: RELEASE_TOKEN_UNSAVED,
+      });
+    }
     await writeManagementToken(
       dir,
       applyTrial(current, trial, now, process.env.SHORTLINE_LEASE_OWNER ?? null, currentLeaseEpoch() ?? 0),

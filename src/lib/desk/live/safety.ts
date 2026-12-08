@@ -86,6 +86,28 @@ export function entryAllowed(input: {
   );
 }
 
+export const RELEASE_TOKEN_UNSAVED =
+  "DATABASE RELEASE LATCHED. Management token was not updated. No new entry was authorized. The saved position was not cleared.";
+
+/**
+ * Database release committed and the management token still does not show it.
+ * A saved short or an unresolved client order is still on the token. Callers
+ * must not mark that token flat and must not authorize an entry.
+ */
+export function releaseLeftTokenBehind(
+  trial: { releasedAt: number | null },
+  token: {
+    releasedAt: number | null;
+    inflight: unknown;
+    flatAt: number | null;
+    confirmedShortSize: number | null;
+  } | null,
+): boolean {
+  if (trial.releasedAt == null || token == null || token.releasedAt != null) return false;
+  if (token.inflight) return true;
+  return token.flatAt == null && token.confirmedShortSize != null && token.confirmedShortSize !== 0;
+}
+
 export function releaseToPaperDecision(input: {
   now: number;
   killedAt: number | null;

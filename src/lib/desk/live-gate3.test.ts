@@ -5,13 +5,14 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import net from "node:net";
 import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { Pool, type PoolClient } from "pg";
 import type { Sql } from "../db.ts";
-import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, type TrialRow } from "./live/gate.ts";
+import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, assessTrial, type TrialRow } from "./live/gate.ts";
 import { armLiveTrial, killLiveTrial, returnToPaper, type LivePanel } from "./live/control.ts";
 import {
   commitTrialTransition,
@@ -22,15 +23,33 @@ import {
 } from "./live/persist.ts";
 import { currentLeaseEpoch, noteLeaseEpoch, peekDeskMonitor, setDeskMonitor } from "./live/authority.ts";
 import type { LiveExchange } from "./live/session.ts";
+import { entryAllowed, liveFollowUp, RELEASE_TOKEN_UNSAVED, releaseLeftTokenBehind } from "./live/safety.ts";
+import { applyTrial, type ManagementToken } from "./live/token.ts";
+import {
+  acquireManagementAuthority,
+  readManagementToken,
+  releaseManagementAuthority,
+  writeManagementToken,
+} from "./live/token-store.ts";
 
-const PORT = 54329;
 const DB_NAME = "shortline_gate3";
 const OLD_LEASE = "2020-01-01T00:00:00.000Z";
-const NONE: LeaseExpectation = { required: false };
+const NONE: LeaseExpectation = { required: false, testOnly: true };
+const MARKER = "SHORTLINE_GATE3_OWNED";
+
+type OwnedCluster = {
+  port: number;
+  dataDir: string;
+  socketDir: string;
+  pgCtl: string;
+  env: NodeJS.ProcessEnv;
+  adminUrl: string;
+  databaseUrl: string;
+};
 
 let pool: Pool;
 let sql: Sql;
-let databaseUrl = "";
+let ownedCluster: OwnedCluster | null = null;
 
 function defer() {
   let resolve: () => void = () => undefined;
@@ -50,6 +69,18 @@ function portOpen(port: number): Promise<boolean> {
     };
     socket.once("connect", () => finish(true));
     socket.once("error", () => finish(false));
+  });
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = address && typeof address === "object" ? address.port : 0;
+      server.close(() => resolve(port));
+    });
   });
 }
 
@@ -122,7 +153,7 @@ function pgEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function startCluster(): void {
+async function startOwnedCluster(): Promise<OwnedCluster> {
   const initdb = pgBin("initdb");
   const pgCtl = pgBin("pg_ctl");
   const postgres = pgBin("postgres");
@@ -132,44 +163,61 @@ function startCluster(): void {
     );
   }
   ensureFakeUid();
-  const dataDir = "/tmp/shortline-gate3-pg";
-  const socketDir = "/tmp/shortline-gate3-sock";
-  mkdirSync(socketDir, { recursive: true });
+  const dataDir = mkdtempSync(path.join(tmpdir(), "shortline-gate3-"));
+  const socketDir = mkdtempSync(path.join(tmpdir(), "shortline-gate3-sock-"));
   const env = pgEnv();
-  if (!existsSync(path.join(dataDir, "PG_VERSION"))) {
-    mkdirSync(dataDir, { recursive: true });
-    const init = spawnSync(initdb, ["-D", dataDir, "--username=shortline", "--auth=trust", "--no-instructions"], {
-      env,
-      encoding: "utf8",
-    });
-    if (init.status !== 0) throw new Error(`initdb failed: ${init.stderr || init.stdout}`);
+  const init = spawnSync(initdb, ["-D", dataDir, "--username=shortline", "--auth=trust", "--no-instructions"], {
+    env,
+    encoding: "utf8",
+  });
+  if (init.status !== 0) {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(socketDir, { recursive: true, force: true });
+    throw new Error(`initdb failed: ${init.stderr || init.stdout}`);
   }
+  writeFileSync(path.join(dataDir, MARKER), "owned-by-shortline-gate3-test\n");
+  const port = await freePort();
   const started = spawnSync(
     pgCtl,
-    ["-D", dataDir, "-l", "/tmp/shortline-gate3.log", "-w", "-o", `-p ${PORT} -k ${socketDir} -c listen_addresses=127.0.0.1`, "start"],
+    ["-D", dataDir, "-l", path.join(socketDir, "server.log"), "-w", "-o", `-p ${port} -k ${socketDir} -c listen_addresses=127.0.0.1`, "start"],
     { env, encoding: "utf8" },
   );
-  if (started.status !== 0) throw new Error(`pg_ctl start failed: ${started.stderr || started.stdout}`);
+  if (started.status !== 0) {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(socketDir, { recursive: true, force: true });
+    throw new Error(`pg_ctl start failed: ${started.stderr || started.stdout}`);
+  }
+  return {
+    port,
+    dataDir,
+    socketDir,
+    pgCtl,
+    env,
+    adminUrl: `postgres://shortline@127.0.0.1:${port}/postgres`,
+    databaseUrl: `postgres://shortline@127.0.0.1:${port}/${DB_NAME}`,
+  };
 }
 
-async function ensureDatabase(): Promise<string> {
-  const fromEnv = process.env.SHORTLINE_GATE3_PG_URL?.trim();
-  if (fromEnv) return fromEnv;
-  if (!(await portOpen(PORT))) startCluster();
-  const admin = new Pool({
-    host: "127.0.0.1",
-    port: PORT,
-    user: "shortline",
-    database: "postgres",
-    connectionTimeoutMillis: 4000,
+/** Stops and deletes a cluster only when this process wrote its ownership marker. */
+function stopOwnedCluster(cluster: OwnedCluster): void {
+  const marker = path.join(cluster.dataDir, MARKER);
+  if (!existsSync(marker)) return;
+  spawnSync(cluster.pgCtl, ["-D", cluster.dataDir, "-m", "fast", "stop"], {
+    env: cluster.env,
+    encoding: "utf8",
   });
+  rmSync(cluster.socketDir, { recursive: true, force: true });
+  rmSync(cluster.dataDir, { recursive: true, force: true });
+}
+
+async function createGateDatabase(adminUrl: string): Promise<void> {
+  const admin = new Pool({ connectionString: adminUrl, max: 1, connectionTimeoutMillis: 4000 });
   try {
     const existing = await admin.query<{ datname: string }>("select datname from pg_database where datname = $1", [DB_NAME]);
     if (existing.rows.length === 0) await admin.query(`create database ${DB_NAME}`);
   } finally {
     await admin.end();
   }
-  return `postgres://shortline@127.0.0.1:${PORT}/${DB_NAME}`;
 }
 
 function clientSql(client: PoolClient): Sql {
@@ -310,14 +358,33 @@ async function commit(
 }
 
 before(async () => {
-  databaseUrl = await ensureDatabase();
-  pool = new Pool({ connectionString: databaseUrl, max: 4, connectionTimeoutMillis: 4000 });
+  const fromEnv = process.env.SHORTLINE_GATE3_PG_URL?.trim();
+  if (fromEnv) {
+    ownedCluster = null;
+    pool = new Pool({ connectionString: fromEnv, max: 4, connectionTimeoutMillis: 4000 });
+  } else {
+    ownedCluster = await startOwnedCluster();
+    await createGateDatabase(ownedCluster.adminUrl);
+    pool = new Pool({ connectionString: ownedCluster.databaseUrl, max: 4, connectionTimeoutMillis: 4000 });
+  }
   sql = poolSql(pool);
-  await applyMigrations(pool);
+  try {
+    await applyMigrations(pool);
+  } catch (error) {
+    await pool.end().catch(() => undefined);
+    if (ownedCluster) stopOwnedCluster(ownedCluster);
+    ownedCluster = null;
+    throw error;
+  }
 });
 
 after(async () => {
-  await pool?.end();
+  await pool?.end().catch(() => undefined);
+  if (ownedCluster) {
+    const started = ownedCluster;
+    ownedCluster = null;
+    stopOwnedCluster(started);
+  }
 });
 
 beforeEach(async () => {
@@ -631,6 +698,9 @@ async function withControlEnv(run: () => Promise<void>): Promise<void> {
 
 test("control arm loses to a kill committed on another connection and does not call the exchange", async () => {
   await withControlEnv(async () => {
+    process.env.SHORTLINE_LEASE_OWNER = "worker-a";
+    noteLeaseEpoch(4);
+    await seedLease("worker-a", 4);
     const calls: string[] = [];
     const exchange = {
       async call(request: { method: string; path: string }) {
@@ -763,4 +833,220 @@ test("control kill and return use the database transaction and do not call the e
     assert.equal(done?.killedAt, now + 30);
     assert.equal(calls.length, 0);
   });
+});
+
+test("production arm, kill, and return fail closed without an owner, an epoch, or a current lease", async () => {
+  await withControlEnv(async () => {
+    const now = Date.parse("2026-12-08T16:00:00.000Z");
+    await seedLease("worker-a", 4);
+    const seeded = await seedTrial(row({ killedAt: now - 1000 }));
+    if (!seeded) throw new Error("seed missing");
+    let probes = 0;
+    const io = {
+      sql,
+      panel: quietPanel,
+      auditLive: async () => undefined,
+      probeAccount: async () => {
+        probes += 1;
+        return goodProbe();
+      },
+      readExchangeBook: async () => ({ sizes: [] as number[], orderBook: "empty" as const }),
+    };
+    const unchanged = async () => {
+      assert.deepEqual(await loadTrial(sql), seeded);
+      const lease = await readLease();
+      assert.equal(lease.owner, "worker-a");
+      assert.equal(lease.epoch, 4);
+      assert.equal(lease.until, Date.parse(OLD_LEASE));
+    };
+    delete process.env.SHORTLINE_LEASE_OWNER;
+    noteLeaseEpoch(null);
+    await assert.rejects(armLiveTrial(ARM_PHRASE, now, io), /Worker lease was lost/);
+    await assert.rejects(killLiveTrial(KILL_PHRASE, now, io), /Worker lease was lost/);
+    await assert.rejects(returnToPaper(PAPER_PHRASE, now, io), /Worker lease was lost/);
+    await unchanged();
+    noteLeaseEpoch(4);
+    await assert.rejects(armLiveTrial(ARM_PHRASE, now, io), /Worker lease was lost/);
+    await assert.rejects(killLiveTrial(KILL_PHRASE, now, io), /Worker lease was lost/);
+    await assert.rejects(returnToPaper(PAPER_PHRASE, now, io), /Worker lease was lost/);
+    await unchanged();
+    process.env.SHORTLINE_LEASE_OWNER = "worker-a";
+    noteLeaseEpoch(null);
+    await assert.rejects(armLiveTrial(ARM_PHRASE, now, io), /Worker lease was lost/);
+    await assert.rejects(killLiveTrial(KILL_PHRASE, now, io), /Worker lease was lost/);
+    await assert.rejects(returnToPaper(PAPER_PHRASE, now, io), /Worker lease was lost/);
+    await unchanged();
+    assert.equal(probes, 0);
+    noteLeaseEpoch(4);
+    await seedLease("worker-b", 9);
+    await assert.rejects(armLiveTrial(ARM_PHRASE, now, io), /Worker lease was lost/);
+    assert.equal(probes, 1);
+    await assert.rejects(killLiveTrial(KILL_PHRASE, now, io), /Worker lease was lost/);
+    await assert.rejects(returnToPaper(PAPER_PHRASE, now, io), /Worker lease was lost/);
+    assert.equal(probes, 1);
+    assert.deepEqual(await loadTrial(sql), seeded);
+    const stale = await readLease();
+    assert.equal(stale.owner, "worker-b");
+    assert.equal(stale.epoch, 9);
+    assert.equal(stale.until, Date.parse(OLD_LEASE));
+  });
+});
+
+test("a lease-free transition without the test marker does not write", async () => {
+  const seeded = await seedTrial(row({ killedAt: Date.parse("2026-12-08T12:00:00.000Z") }));
+  if (!seeded) throw new Error("seed missing");
+  await seedLease("worker-a", 4);
+  const before = await readLease();
+  await assert.rejects(
+    commitTrialTransition(
+      { kind: "kill", expected: seeded, at: Date.parse("2026-12-08T12:01:00.000Z") },
+      { required: false } as unknown as LeaseExpectation,
+      undefined,
+      sql,
+    ),
+    /Worker lease was lost/,
+  );
+  assert.equal((await loadTrial(sql))?.killedAt, seeded.killedAt);
+  const afterLease = await readLease();
+  assert.equal(afterLease.owner, before.owner);
+  assert.equal(afterLease.epoch, before.epoch);
+  assert.equal(afterLease.until, before.until);
+});
+
+test("a database release whose token write fails does not authorize an entry or clear the saved short", async () => {
+  await withControlEnv(async () => {
+    const now = Date.parse("2026-12-08T17:00:00.000Z");
+    process.env.SHORTLINE_LEASE_OWNER = "worker-a";
+    noteLeaseEpoch(4);
+    await seedLease("worker-a", 4);
+    const seeded = await seedTrial(row({ armedAt: now - 60_000, expiresAt: now + 3_600_000, killedAt: now - 1000 }));
+    if (!seeded) throw new Error("seed missing");
+    const dir = mkdtempSync(path.join(tmpdir(), "shortline-release-"));
+    chmodSync(dir, 0o700);
+    process.env.SHORTLINE_STATE_DIR = dir;
+    const saved: ManagementToken = {
+      schemaVersion: 1,
+      trialId: "current",
+      armedAt: seeded.armedAt,
+      expiresAt: seeded.expiresAt,
+      killedAt: seeded.killedAt,
+      releasedAt: null,
+      armedAvailableInr: seeded.armedAvailableInr,
+      armedTotalInr: seeded.armedTotalInr,
+      lastSuccessfulDbReadAt: now - 60_000,
+      leaseOwner: "worker-a",
+      leaseEpoch: 4,
+      productId: 27,
+      productSymbol: "BTCUSD",
+      shortGeneration: 1,
+      confirmedShortSize: -4,
+      confirmedAt: now - 50_000,
+      flatAt: null,
+      openedByClientOrderId: "slentry-open",
+      stopIntent: null,
+      inflight: null,
+      mode: "manage",
+    };
+    const acquired = await acquireManagementAuthority(dir);
+    if (!acquired.ok) throw new Error(acquired.reason);
+    try {
+      assert.equal(await writeManagementToken(dir, saved), true);
+      const seen: { token: ManagementToken | null } = { token: null };
+      await assert.rejects(
+        returnToPaper(PAPER_PHRASE, now, {
+          sql,
+          panel: quietPanel,
+          auditLive: async () => undefined,
+          readExchangeBook: async () => ({ sizes: [], orderBook: "empty" }),
+          writeManagementToken: async (_dir, token) => {
+            seen.token = token;
+            return false;
+          },
+        }),
+        /DATABASE RELEASE LATCHED/,
+      );
+      const stored = await loadTrial(sql);
+      assert.equal(stored?.releasedAt, now);
+      assert.equal(stored?.killedAt, seeded.killedAt);
+      const onDisk = await readManagementToken(dir);
+      assert.equal(onDisk?.releasedAt, null);
+      assert.equal(onDisk?.confirmedShortSize, -4);
+      assert.equal(onDisk?.flatAt, null);
+      assert.equal(onDisk?.inflight, null);
+      assert.equal(seen.token?.releasedAt, now);
+      assert.equal(seen.token?.confirmedShortSize, -4);
+      assert.equal(seen.token?.flatAt, null);
+      assert.equal(releaseLeftTokenBehind(stored ?? { releasedAt: null }, onDisk), true);
+      const gate = assessTrial({
+        unlock: "I_UNDERSTAND_LIVE_RISK",
+        trial: stored,
+        now,
+        killed: stored?.killedAt != null,
+      });
+      assert.equal(gate.entriesAllowed, false);
+      assert.equal(gate.manageExchange, false);
+      assert.equal(liveFollowUp({ signalFailed: false, trialLoaded: true, manageExchange: gate.manageExchange }).runExchange, false);
+      assert.equal(
+        entryAllowed({
+          gateEntries: gate.entriesAllowed,
+          blockNewEntries: true,
+          marketOk: true,
+          proposalReady: true,
+          riskApproved: true,
+        }),
+        false,
+      );
+      const synced = applyTrial(onDisk, stored ?? seeded, now, "worker-a", 4);
+      assert.equal(synced.releasedAt, now);
+      assert.equal(synced.confirmedShortSize, -4);
+      assert.equal(synced.flatAt, null);
+      assert.equal(synced.inflight, null);
+      assert.equal(peekDeskMonitor().manual, true);
+      assert.equal(peekDeskMonitor().phrase, RELEASE_TOKEN_UNSAVED);
+    } finally {
+      await releaseManagementAuthority();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("cleanup stops only a cluster this file started", async () => {
+  const alien = mkdtempSync(path.join(tmpdir(), "shortline-alien-"));
+  writeFileSync(path.join(alien, "postmaster.pid"), "999999\n");
+  stopOwnedCluster({
+    port: 1,
+    dataDir: alien,
+    socketDir: alien,
+    pgCtl: "pg_ctl",
+    env: process.env,
+    adminUrl: "",
+    databaseUrl: "",
+  });
+  assert.equal(existsSync(alien), true);
+  assert.equal(existsSync(path.join(alien, "postmaster.pid")), true);
+  rmSync(alien, { recursive: true, force: true });
+  if (process.env.SHORTLINE_GATE3_PG_URL?.trim()) {
+    assert.equal(ownedCluster, null);
+    return;
+  }
+  if (!ownedCluster) throw new Error("the harness did not record the cluster it started");
+  const primaryDir = ownedCluster.dataDir;
+  const extra = await startOwnedCluster();
+  const probe = new Pool({ connectionString: extra.adminUrl, max: 1, connectionTimeoutMillis: 4000 });
+  try {
+    const result = await probe.query<{ ok: number }>("select 1 as ok");
+    assert.equal(Number(result.rows[0]?.ok), 1);
+    assert.equal(await portOpen(extra.port), true);
+    await probe.end();
+    stopOwnedCluster(extra);
+    assert.equal(existsSync(extra.dataDir), false);
+    assert.equal(existsSync(extra.socketDir), false);
+    assert.equal(await portOpen(extra.port), false);
+    await pool.query("select 1");
+    assert.equal(existsSync(primaryDir), true);
+    assert.equal(existsSync(path.join(primaryDir, MARKER)), true);
+  } finally {
+    await probe.end().catch(() => undefined);
+    if (existsSync(extra.dataDir)) stopOwnedCluster(extra);
+  }
 });

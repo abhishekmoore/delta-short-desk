@@ -3,7 +3,7 @@ import { createDeltaExchange } from "./http.ts";
 import { auditLive, commitTrialTransition, loadLastAudit, loadTrial, saveTrial, type LeaseExpectation } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { readMarginedBook, readOrderBook } from "./reconcile.ts";
-import { presentExecution, releaseToPaperDecision } from "./safety.ts";
+import { presentExecution, RELEASE_TOKEN_UNSAVED, releaseToPaperDecision } from "./safety.ts";
 import { probeAccount, type ProbeReport } from "./probe.ts";
 import { ORDER_LIST_QUERY, type LiveExchange } from "./session.ts";
 import { liveExecutionInFlight, withLiveLock } from "./lock.ts";
@@ -12,7 +12,7 @@ import type { Sql } from "@/lib/db";
 import { resolveConfig } from "../types.ts";
 import { peekDeskMonitor, renewAdminLease, setDeskMonitor, currentLeaseEpoch } from "./authority.ts";
 import { runOutageManagement } from "./outage.ts";
-import { applyTrial } from "./token.ts";
+import { applyTrial, type ManagementToken } from "./token.ts";
 import {
   localLeaseOwner,
   managementAuthorityRevoked,
@@ -174,6 +174,11 @@ type ArmIo = {
   renewAdminLease?: () => Promise<boolean>;
   panel?: (now: number) => Promise<LivePanel>;
   readExchangeBook?: () => Promise<{ sizes: number[] | null; orderBook: "empty" | "open" | "unknown" }>;
+  /**
+   * Test seam. Production never sets this. A false return is a failed token
+   * write after the database latch, not permission to clear the saved position.
+   */
+  writeManagementToken?: (dir: string, token: ManagementToken) => Promise<boolean>;
   /** Production omits this. Tests pass the PostgreSQL handle used for the atomic transition. */
   sql?: Sql;
 };
@@ -212,18 +217,18 @@ async function assertAdminLease(renew: () => Promise<boolean>): Promise<void> {
   if (!held) throw new Error("Worker lease was lost. Nothing was sent.");
 }
 
+/** Injected loadTrial or saveTrial is the in-memory test seam. Production calls do not pass either, and requireAdminLease fails closed. */
 function usesMemoryTrial(io?: ArmIo): boolean {
   return Boolean(io?.saveTrial || io?.loadTrial);
 }
 
-/** Shape check only. The database renew happens inside commitTrialTransition. */
+/** Production arm, kill, and return. Missing owner or epoch is not a lease. */
 function requireAdminLease(): LeaseExpectation {
   const owner = process.env.SHORTLINE_LEASE_OWNER?.trim() ?? "";
   const epoch = currentLeaseEpoch();
-  if ((owner && epoch == null) || (!owner && epoch != null)) {
+  if (!owner || epoch == null) {
     throw new Error("Worker lease was lost. Nothing was sent.");
   }
-  if (!owner || epoch == null) return { required: false };
   const ttlMs = Math.max(resolveConfig(process.env).cycleIntervalMs * 3, 90_000);
   return { required: true, owner, epoch, ttlMs };
 }
@@ -351,8 +356,15 @@ async function killLiveTrialLocked(confirm: string, now: number, io?: ArmIo): Pr
       : current
         ? { ...current, killedAt: now }
         : null;
-    if (!next || !(await writeManagementToken(dir, next))) {
-      throw new Error("Kill was not latched on the management token. No order was sent.");
+    const writeToken = io?.writeManagementToken ?? writeManagementToken;
+    if (!next || !(await writeToken(dir, next))) {
+      setDeskMonitor({
+        manual: true,
+        observeOnly: true,
+        databaseUnavailable: false,
+        phrase: "KILL LATCHED. Management token was not updated. No order was sent. The saved position was not cleared.",
+      });
+      throw new Error("KILL LATCHED. Management token was not updated. No order was sent. The saved position was not cleared.");
     }
   } else if (!trialLoaded) {
     throw new Error("Database unavailable and no management lock is held. No order was sent.");
@@ -440,7 +452,17 @@ async function returnToPaperLocked(confirm: string, now: number, io?: ArmIo): Pr
   const writeToken = async () => {
     if (dir && managementLockHeld()) {
       const current = token ?? (await readManagementToken(dir));
-      if (current && !(await writeManagementToken(dir, { ...current, releasedAt: now }))) {
+      const write = io?.writeManagementToken ?? writeManagementToken;
+      if (current && !(await write(dir, { ...current, releasedAt: now }))) {
+        if (!memory) {
+          setDeskMonitor({
+            manual: true,
+            observeOnly: true,
+            databaseUnavailable: false,
+            phrase: RELEASE_TOKEN_UNSAVED,
+          });
+          throw new Error(RELEASE_TOKEN_UNSAVED);
+        }
         throw new Error("Management token was not updated. Return to paper was not applied.");
       }
     }

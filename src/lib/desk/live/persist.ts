@@ -110,7 +110,7 @@ export async function saveTrial(trial: TrialRow): Promise<void> {
 }
 
 export type LeaseExpectation =
-  | { required: false }
+  | { required: false; testOnly: true }
   | { required: true; owner: string; epoch: number; ttlMs: number };
 
 export type TrialTransition =
@@ -149,6 +149,7 @@ export async function commitTrialTransition(
   hooks?: TransitionHooks,
   sql?: Sql,
 ): Promise<TrialRow> {
+  if (!lease.required && lease.testOnly !== true) throw new Error(LEASE_LOST);
   const handle = sql ?? (await db());
   return handle.transaction(async (tx) => {
     if (hooks?.beforeLock) await hooks.beforeLock();
