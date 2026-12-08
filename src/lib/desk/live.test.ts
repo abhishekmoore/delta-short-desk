@@ -57,6 +57,7 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     trialId: "current",
     entriesAllowed: true,
     kill: false,
+    armedAt: 1_700_000_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 250_000,
     heldSymbol: null,
@@ -98,6 +99,7 @@ function scripted(handler: (call: LiveCall) => unknown | undefined) {
         calls.push(input);
         const custom = handler(input);
         if (custom !== undefined) return { success: true, result: custom };
+        if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
         if (input.path === "/v2/sub_accounts") {
           return {
             success: true,
