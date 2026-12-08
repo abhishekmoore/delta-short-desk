@@ -361,6 +361,7 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     now: NOW,
     cycleBucket: 1,
     trialId: "current",
+    armedAt: NOW - 60_000,
     entriesAllowed: false,
     kill: false,
     armedAvailableInr: 100_000,
