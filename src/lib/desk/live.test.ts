@@ -550,6 +550,58 @@ test("the read-only probe never places or cancels an order", async () => {
   assert.equal(JSON.stringify(report).includes("secret"), false);
 });
 
+test("the probe accepts only an explicit empty book and refuses an unreadable one", async () => {
+  const calls: LiveCall[] = [];
+  const probe = async (books: { positions: unknown; orders: unknown }) => {
+    calls.length = 0;
+    return probeAccount(
+      {
+        async call(input) {
+          calls.push(input);
+          if (input.method !== "GET") throw new Error("probe sent a write");
+          if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
+          if (input.path === "/v2/sub_accounts") {
+            return { success: true, result: [{ id: 42, margin_mode: "isolated" }] };
+          }
+          if (input.path === "/v2/positions/margined") return books.positions;
+          if (input.path === "/v2/orders") return books.orders;
+          if (input.path === "/v2/products") return { success: true, result: [] };
+          return { success: true, result: [] };
+        },
+      },
+      null,
+    );
+  };
+  const flat = await probe({ positions: { success: true, result: [] }, orders: [] });
+  assert.equal(flat.suitable, true);
+  assert.equal(flat.positionCount, 0);
+  assert.equal(flat.orderCount, 0);
+  assert.match(flat.reason, /Flat isolated account/);
+  assert.equal(calls.every((call) => call.method === "GET"), true);
+
+  const unread = [
+    { positions: { success: true, result: [{ size: "nope" }] }, orders: [] },
+    { positions: { success: true, result: [shortRow, { product_id: 28, product_symbol: "ETHUSD" }] }, orders: [] },
+    { positions: { success: true }, orders: [] },
+    { positions: { success: false, result: [] }, orders: [] },
+    { positions: { success: true, result: { positions: [] } }, orders: [] },
+    { positions: [], orders: { success: true, result: [{ id: 1, product_id: 27 }] } },
+    { positions: [], orders: { success: true, result: [pendingStop(1), { id: 2 }] } },
+    { positions: [], orders: { success: false, result: [] } },
+    { positions: [], orders: { success: true } },
+    { positions: [], orders: { success: true, result: { orders: [] } } },
+    { positions: [], orders: Array.from({ length: 100 }, () => pendingStop(1)) },
+  ];
+  for (const books of unread) {
+    const report = await probe(books);
+    assert.equal(report.suitable, false);
+    assert.doesNotMatch(report.reason, /Flat isolated account/);
+    assert.match(report.reason, /not treated as (flat|empty)/);
+    assert.equal(calls.every((call) => call.method === "GET"), true);
+    assert.equal(calls.some((call) => /orders|positions|margin|leverage/i.test(call.path) && call.method !== "GET"), false);
+  }
+});
+
 test("an unmeasured wallet total blocks a new entry and an open loss is not taken from the API pnl fields", async () => {
   const blind = scripted((call) => {
     if (call.path === "/v2/wallet/balances") return [walletRow];

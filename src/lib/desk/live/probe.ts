@@ -1,7 +1,7 @@
 import { createDeltaExchange } from "./http.ts";
 import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
-import { accountReadyForNewEntry, parseOrder, parsePosition, type RestingOrder } from "./reconcile.ts";
+import { accountReadyForNewEntry, readMarginedBook, readOrderBook } from "./reconcile.ts";
 import { ORDER_LIST_QUERY, type LiveCall, type LiveExchange } from "./session.ts";
 import { selectInrFuturesWallet } from "./wallet.ts";
 
@@ -81,15 +81,18 @@ function emptyProbe(reason: string): ProbeReport {
 
 /**
  * Authenticated reads only. Throws if a non-GET is attempted.
- * Does not place, cancel, or change margin mode or leverage.
+ * Position and order bodies use the strict parsers. An empty list is empty.
+ * A malformed row, missing result, rejected response, or truncated page is not
+ * flat and is not suitable. Does not place, cancel, or change margin or leverage.
  */
 export async function probeAccount(exchange: LiveExchange, productId: number | null): Promise<ProbeReport> {
   const methodsUsed: string[] = [];
-  const call = async (input: LiveCall) => {
+  const raw = async (input: LiveCall) => {
     if (input.method !== "GET") throw new Error(`Read-only probe refuses ${input.method} ${input.path}.`);
     methodsUsed.push(`GET ${input.path}`);
-    return unwrap(await exchange.call(input));
+    return exchange.call(input);
   };
+  const call = async (input: LiveCall) => unwrap(await raw(input));
   const wallet = selectInrFuturesWallet(await call({ method: "GET", path: "/v2/wallet/balances" }));
   const marginResolved =
     "error" in wallet
@@ -97,14 +100,17 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
       : marginModeFromSubaccounts(await call({ method: "GET", path: ACCOUNT_MARGIN_PATH }), wallet.userId);
   const marginMode = "marginMode" in marginResolved ? marginResolved.marginMode : null;
   const marginError = "error" in marginResolved ? marginResolved.error : null;
-  const positionBody = await call({ method: "GET", path: "/v2/positions/margined" });
-  const positionRows = (Array.isArray(positionBody) ? positionBody : [])
-    .map(parsePosition)
-    .filter((row): row is NonNullable<typeof row> => row != null);
-  const orderBody = await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY });
-  const orderRows = (Array.isArray(orderBody) ? orderBody : [])
-    .map(parseOrder)
-    .filter((row): row is RestingOrder => row != null);
+  const positionBook = readMarginedBook(await raw({ method: "GET", path: "/v2/positions/margined" }));
+  const orderBook = readOrderBook(await raw({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }));
+  const positionRows = positionBook.ok ? positionBook.positions : [];
+  const orderRows = orderBook.ok && !orderBook.truncated ? orderBook.orders : [];
+  const bookError = !positionBook.ok
+    ? positionBook.reason
+    : !orderBook.ok
+      ? orderBook.reason
+      : orderBook.truncated
+        ? "The order list was truncated. The order book was not treated as empty."
+        : null;
   const productBody = await call({
     method: "GET",
     path: "/v2/products",
@@ -126,8 +132,8 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
   const walletError = "error" in wallet ? wallet.error : null;
   return {
     readOnly: true,
-    suitable: ready.ok && walletError == null,
-    reason: marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
+    suitable: bookError == null && ready.ok && walletError == null,
+    reason: bookError ?? marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
     marginMode,
     positionCount: positionRows.length,
     orderCount: orderRows.length,
