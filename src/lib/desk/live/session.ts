@@ -320,7 +320,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
           query: `product_id=${productId}`,
         });
         const size = signedSize(rawPosition);
-        if (size == null) return unknownBook(`Real-time position for ${position.symbol} was unreadable. No order was sent.`);
+        if (size == null) return unknownBook(`Real-time position for ${symbol} was unreadable. No order was sent.`);
         if (size === 0) continue;
         if (!position) {
           return unknownBook(`Real-time API shows exposure in ${symbol}, but the margined book has no matching position details. No order was sent.`);
@@ -396,7 +396,10 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       path: "/v2/wallet/transactions",
       query: `start_time=${Math.floor(intent.armedAt * 1000)}&end_time=${Math.floor(intent.now * 1000)}&page_size=100`,
     });
-    const envelope = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+    const outer = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+    const envelope = outer?.result && typeof outer.result === "object" && !Array.isArray(outer.result)
+      ? outer.result as Record<string, unknown>
+      : outer;
     const rows = envelope && "result" in envelope ? envelope.result : null;
     const meta = envelope?.meta && typeof envelope.meta === "object" ? envelope.meta as Record<string, unknown> : null;
     if (!Array.isArray(rows) || !meta || (meta.after != null && meta.after !== "")) {
