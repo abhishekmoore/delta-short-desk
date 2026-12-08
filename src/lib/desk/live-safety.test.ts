@@ -1525,4 +1525,34 @@ test("trial expiry blocks a new entry, keeps a protected short, and raises an al
   assert.equal(held.calls.some((call) => call.method === "POST"), false);
 });
 
-
+test("floating open-position loss at the 500 INR cap triggers reduce-only flatten", async () => {
+  let exposureReads = 0;
+  const losingShort = { ...shortRow, mark_price: "102" };
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return ok([{ ...walletRow, balance: "250000" }]);
+    if (call.path === "/v2/positions/margined") return ok([losingShort]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    if (call.path === "/v2/positions") {
+      exposureReads += 1;
+      return ok(
+        exposureReads > 1
+          ? { size: 0, product_id: 27, product_symbol: "BTCUSD" }
+          : { size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100", mark_price: "102" },
+      );
+    }
+    if (call.method === "POST") return ok({ id: 99, size: 4, unfilled_size: 0, state: "filled" });
+    return undefined;
+  });
+  const report = await runLiveSession(
+    book.exchange,
+    intent({ armedAvailableInr: 100_000, armedTotalInr: 250_000 }),
+  );
+  const close = book.calls.find((call) => call.method === "POST" && call.body?.time_in_force === "ioc");
+  assert.equal(report.status, "flattened");
+  assert.equal(report.positionSize, 0);
+  assert.equal(report.error, TRIAL_LOSS_CONFIRMED_FLAT);
+  assert.equal(report.walletLossInr, 680);
+  assert.equal(close?.body?.reduce_only, "true");
+  assert.equal(close?.body?.side, "buy");
+  assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
+});
