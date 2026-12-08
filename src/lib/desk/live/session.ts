@@ -17,6 +17,7 @@ import { DAILY_LOSS_FRACTION, TRIAL_LOSS_CAP_INR, liveLeverage, measureDailyLoss
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
 import { selectInrFuturesWallet, type FuturesWallet } from "./wallet.ts";
+import { tickerTimeMs } from "../math.ts";
 
 export const ORDER_LIST_QUERY = "states=open,pending&page_size=100";
 export const KILL_ATTEMPTS = 3;
@@ -44,6 +45,8 @@ export type LiveIntent = {
   entriesAllowed: boolean;
   kill: boolean;
   armedAt: number;
+  /** Production live pass requires fresh position and mark-price snapshots before risk decisions. */
+  requireFreshPositionData?: boolean;
   armedAvailableInr: number;
   armedTotalInr: number | null;
   heldSymbol: string | null;
@@ -294,6 +297,49 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     );
   }
   sawPositions = true;
+
+  if (intent.requireFreshPositionData) {
+    const refreshed: ExchangePosition[] = [];
+    for (const position of positions) {
+      try {
+        const rawPosition = await call({
+          method: "GET",
+          path: "/v2/positions",
+          query: `product_id=${position.productId}`,
+        });
+        const size = signedSize(rawPosition);
+        if (size == null) return unknownBook(`Real-time position for ${position.symbol} was unreadable. No order was sent.`);
+        if (size === 0) continue;
+        const row = Array.isArray(rawPosition) ? rawPosition[0] : rawPosition;
+        if (!row || typeof row !== "object" || Array.isArray(row)) {
+          return unknownBook(`Real-time position details for ${position.symbol} were unreadable. No order was sent.`);
+        }
+        const entry = Number((row as Record<string, unknown>).entry_price);
+        if (!Number.isFinite(entry) || !(entry > 0)) {
+          return unknownBook(`Real-time entry price for ${position.symbol} was missing. No order was sent.`);
+        }
+        const rawTicker = await call({ method: "GET", path: `/v2/tickers/${encodeURIComponent(position.symbol)}` });
+        if (!rawTicker || typeof rawTicker !== "object" || Array.isArray(rawTicker)) {
+          return unknownBook(`Live mark ticker for ${position.symbol} was unreadable. No order was sent.`);
+        }
+        const ticker = rawTicker as Record<string, unknown>;
+        const mark = Number(ticker.mark_price);
+        const timestamp = Number(ticker.timestamp);
+        const timestampMs = Number.isFinite(timestamp) ? tickerTimeMs(timestamp) : Number.NaN;
+        const age = intent.now - timestampMs;
+        if (
+          !Number.isFinite(mark) || !(mark > 0) ||
+          !Number.isFinite(age) || age < -5_000 || age > 10_000
+        ) {
+          return unknownBook(`Live mark ticker for ${position.symbol} is missing or stale. No order was sent.`);
+        }
+        refreshed.push({ ...position, size, entryPrice: entry, markPrice: mark });
+      } catch {
+        return unknownBook(`Real-time position or mark-price read failed for ${position.symbol}. No order was sent.`);
+      }
+    }
+    positions = refreshed;
+  }
 
   let orderBook: ReturnType<typeof readOrderBook> | null = null;
   try {
