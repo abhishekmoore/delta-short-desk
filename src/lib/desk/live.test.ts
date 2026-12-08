@@ -679,6 +679,7 @@ test("the read-only probe never places or cancels an order", async () => {
       async call(input) {
         calls.push(input);
         if (input.method !== "GET") throw new Error("probe sent a write");
+        if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
         if (input.path === "/v2/sub_accounts") {
           return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
         }
