@@ -1,5 +1,5 @@
 import { DELTA_INDIA_INR_PER_USD } from "./fx.ts";
-import { clientOrderId, entryOrder, flattenOrder, protectionOrder } from "./orders.ts";
+import { clientOrderId, entryOrder, flattenOrder, protectionOrder, stableStopClientId } from "./orders.ts";
 import { liveProductAllowed } from "./product.ts";
 import {
   accountReadyForNewEntry,
@@ -68,6 +68,17 @@ export type LiveIntent = {
   riskApprovedQty: number;
   /** Re-read immediately before an entry POST. True means kill or release won. */
   killLatched?: () => Promise<boolean>;
+  /** Outage path must pass "manual" so a missing stop price does not flatten. */
+  onMissingStop?: "flatten" | "manual";
+  shortGeneration?: number | null;
+  authorizePost?: (input: {
+    role: "entry" | "stop" | "flat";
+    clientOrderId: string;
+    productId: number;
+    productSymbol: string;
+    attempt: number;
+    stopPriceUsd?: number | null;
+  }) => Promise<boolean>;
 };
 
 export type LiveReport = {
@@ -388,6 +399,33 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     }
   };
 
+  const allowPost = async (
+    role: "entry" | "stop" | "flat",
+    postClientId: string,
+    productId: number,
+    productSymbol: string,
+    attempt: number,
+  ): Promise<boolean> => {
+    if (!intent.authorizePost) return true;
+    try {
+      return await intent.authorizePost({
+        role,
+        clientOrderId: postClientId,
+        productId,
+        productSymbol,
+        attempt,
+        stopPriceUsd: role === "entry" ? intent.stopUsd : null,
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  const stopClientId = (position: { productId: number; symbol: string }): string =>
+    intent.shortGeneration != null && intent.shortGeneration > 0
+      ? stableStopClientId(intent.trialId, position.productId, intent.shortGeneration)
+      : clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
+
   /**
    * Reduce-only limit IOC. Not a market order and not a liquidation.
    * Before every attempt the position size is read again. A timeout does not
@@ -419,6 +457,8 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
         slippageBps: intent.slippageBps,
       });
       if (priced == null) return { state: "open", remaining };
+      const flatId = clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "flat", attempt);
+      if (!(await allowPost("flat", flatId, position.productId, position.symbol, attempt))) return { state: "open", remaining };
       try {
         await call({
           method: "POST",
@@ -427,7 +467,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
             productId: position.productId,
             qty: Math.abs(seen.size),
             limitPrice: priceString(priced, intent.tickSize),
-            clientOrderId: clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "flat", attempt),
+            clientOrderId: flatId,
           }),
         });
       } catch {
@@ -484,7 +524,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     ): book is { ok: true; truncated: false; orders: RestingOrder[] } => book.ok && !book.truncated;
     const first = await readBook();
     if (readable(first) && first.orders.some((order) => stopCoversPosition(order, position))) return "covered";
-    const stopId = clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop");
+    const stopId = stopClientId(position);
     try {
       const parsed = parseOrder(await call({ method: "GET", path: `/v2/orders/client_order_id/${stopId}` }));
       if (parsed && stopCoversPosition(parsed, position)) return "covered";
@@ -502,6 +542,8 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     position: ExchangePosition,
     stopUsd: number,
   ): Promise<"covered" | "absent" | "unknown"> => {
+    const stopId = stopClientId(position);
+    if (!(await allowPost("stop", stopId, position.productId, position.symbol, 0))) return "unknown";
     try {
       await call({
         method: "POST",
@@ -512,7 +554,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
           stopPrice: priceString(stopUsd, intent.tickSize),
           limitPrice: priceString(stopUsd * (1 + intent.slippageBps / 10_000), intent.tickSize),
           kind: "stop_loss_order",
-          clientOrderId: clientOrderId(intent.trialId, position.symbol, intent.cycleBucket, "stop"),
+          clientOrderId: stopId,
         }),
       });
     } catch {
@@ -610,7 +652,19 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
 
   if (state.action === "needs-stop") {
     const restore = stopHint(state.position);
-    if (!restore) {
+    if (!restore || (intent.onMissingStop === "manual" && !stopHint(state.position))) {
+      if (intent.onMissingStop === "manual") {
+        return report({
+          status: "unprotected",
+          error: "Open short has no valid stop intent. No flatten was sent.",
+          alert: "NO VALID STOP INTENT FOR THIS SHORT. No flatten was sent.",
+          walletAvailableInr: availableInr,
+          marginMode,
+          position: state.position,
+          positionSize: state.position.size,
+          positionSymbol: state.position.symbol,
+        });
+      }
       return closeReport(
         state.position,
         "Open short had no stop to restore and was confirmed flat.",
@@ -806,6 +860,19 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   }
 
   const sellLimit = intent.entryUsd * (1 - intent.slippageBps / 10_000);
+  if (!(await allowPost("entry", entryId ?? "missing", intent.productId, intent.symbol, 0))) {
+    return report({
+      status: "unconfirmed",
+      error: "Entry was not sent. Management authority or an unresolved request blocked it.",
+      alert: "CRITICAL: entry was not sent. Manual intervention required.",
+      positionConfirmed: false,
+      positionSize: null,
+      positionSymbol: intent.symbol,
+      walletAvailableInr: availableInr,
+      marginMode,
+      leverage: sized.leverage,
+    });
+  }
   let entryBody: unknown = null;
   let entryThrew = false;
   try {

@@ -7,6 +7,9 @@ import { auditLive, loadLastAudit, loadTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { entryAllowed } from "./safety.ts";
 import { runLiveSession, type LiveExchange, type LiveIntent, type LiveReport } from "./session.ts";
+import { gateLivePost } from "./authority.ts";
+import { bindConfirmedShort } from "./token.ts";
+import { managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./token-store.ts";
 
 function num(value: unknown): number {
   const parsed = Number(value);
@@ -119,10 +122,40 @@ export async function maybeRunLive(
       const row = await loadTrial();
       return row == null || row.killedAt != null || row.releasedAt != null;
     },
+    authorizePost: (post) => gateLivePost(post),
   };
+  const dir = stateDirFromEnv();
+  if (dir && managementLockHeld()) {
+    const token = await readManagementToken(dir);
+    if (token && token.trialId === input.trial.id && token.releasedAt == null) {
+      intent.shortGeneration = token.shortGeneration;
+      if (token.stopIntent && token.stopIntent.stopPriceUsd > 0 && token.stopIntent.productSymbol) {
+        intent.heldSymbol = token.stopIntent.productSymbol;
+        intent.heldStopUsd = token.stopIntent.stopPriceUsd;
+        if (intent.stopUsd == null) intent.stopUsd = token.stopIntent.stopPriceUsd;
+      }
+    }
+  }
   const openExchange = deps?.createExchange ?? createDeltaExchange;
   const exchange = openExchange({ apiBase: INDIA_API_ORIGIN, apiKey: key, apiSecret: secret });
   const result = await run(exchange, intent);
+  if (dir && managementLockHeld() && result.position && result.position.size < 0 && result.positionConfirmed !== false) {
+    const token = await readManagementToken(dir);
+    if (token && token.trialId === input.trial.id && token.releasedAt == null && token.inflight == null) {
+      const stop = token.stopIntent?.stopPriceUsd ?? result.stopUsd ?? intent.stopUsd;
+      const source = stop != null && stop > 0 ? ("entry-intent" as const) : null;
+      await writeManagementToken(
+        dir,
+        bindConfirmedShort(
+          token,
+          { productId: result.position.productId, symbol: result.position.symbol, size: result.position.size },
+          input.now,
+          source ? stop : null,
+          source,
+        ),
+      );
+    }
+  }
   await writeAudit("live-pass", {
     ...result,
     marketDataOk: marketOk,

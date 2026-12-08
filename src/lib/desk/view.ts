@@ -13,13 +13,13 @@ const AGENT_NAMES: AgentCard[] = [
   { id: "7", name: "Memory", state: "IDLE", summary: "No token history recorded yet." },
 ];
 
-export function coldView(config: DeskConfig, runtime: RuntimeSnapshot = emptyRuntime()): DeskView {
+export function coldView(config: DeskConfig, runtime: RuntimeSnapshot = emptyRuntime(), persistenceOk = true): DeskView {
   const check = assessHealth({
     runtime,
     now: Date.now(),
     intervalMs: config.cycleIntervalMs,
     openUnverified: 0,
-    persistenceOk: true,
+    persistenceOk,
   });
   return {
     cold: true,

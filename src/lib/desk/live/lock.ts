@@ -22,3 +22,11 @@ export function endLiveExecution(): void {
 export function liveExecutionInFlight(): boolean {
   return executions > 0;
 }
+
+export function whenLiveLockIdle(): Promise<void> {
+  return chain.then(
+    () => undefined,
+    () => undefined,
+  );
+}
+

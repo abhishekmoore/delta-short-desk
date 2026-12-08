@@ -14,6 +14,12 @@ export function clientOrderId(
   return (`sl${role.slice(0, 1)}${digest}`).slice(0, 32);
 }
 
+/** Stable for one short generation. Not a new id every minute. Not assumed to be idempotent at Delta. */
+export function stableStopClientId(trialId: string, productId: number, generation: number): string {
+  const digest = createHash("sha256").update(`${trialId}|${productId}|${generation}|stop`).digest("hex");
+  return (`sls${digest}`).slice(0, 32);
+}
+
 export function entryOrder(input: {
   productId: number;
   qty: number;

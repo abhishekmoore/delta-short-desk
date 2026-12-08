@@ -1,0 +1,609 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmod, lstat, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { whenLiveLockIdle, withLiveLock } from "./live/lock.ts";
+import { stableStopClientId } from "./live/orders.ts";
+import {
+  ENTRY_OUTCOME_UNKNOWN,
+  FLATTEN_OUTCOME_UNKNOWN,
+  KILL_BOOK_UNREADABLE,
+  KILL_ENTRY_UNKNOWN,
+  KILL_FLATTEN_UNKNOWN,
+  STOP_OUTCOME_UNKNOWN,
+  applyTrial,
+  parseManagementToken,
+  stopIntentBinds,
+  type ManagementToken,
+  type StopIntent,
+} from "./live/token.ts";
+import { classifyClientLookup, decideManagement, type PositionView } from "./live/outage-policy.ts";
+import { runOutageManagement } from "./live/outage.ts";
+import { gateOutagePost } from "./live/authority.ts";
+import { runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
+import {
+  acquireManagementAuthority,
+  readManagementToken,
+  releaseManagementAuthority,
+  stateDirFromEnv,
+  writeManagementToken,
+} from "./live/token-store.ts";
+
+const NOW = Date.parse("2026-12-08T08:00:00.000Z");
+
+function token(patch: Partial<ManagementToken> = {}): ManagementToken {
+  const base: ManagementToken = {
+    schemaVersion: 1,
+    trialId: "current",
+    armedAt: NOW - 86_400_000,
+    expiresAt: NOW - 60_000,
+    killedAt: null,
+    releasedAt: null,
+    armedAvailableInr: 100_000,
+    armedTotalInr: 250_000,
+    lastSuccessfulDbReadAt: NOW - 86_400_000,
+    leaseOwner: "host-1",
+    leaseEpoch: 3,
+    productId: 27,
+    productSymbol: "BTCUSD",
+    shortGeneration: 1,
+    confirmedShortSize: -4,
+    confirmedAt: NOW - 3_600_000,
+    stopIntent: null,
+    inflight: null,
+    mode: "manage",
+  };
+  return { ...base, ...patch };
+}
+
+function boundStop(row: ManagementToken, patch: Partial<StopIntent> = {}): StopIntent {
+  return {
+    trialId: row.trialId,
+    productId: row.productId ?? 27,
+    productSymbol: row.productSymbol ?? "BTCUSD",
+    shortGeneration: row.shortGeneration,
+    stopPriceUsd: 11,
+    source: "entry-intent",
+    intentAt: NOW - 3_600_000,
+    boundConfirmedAt: row.confirmedAt ?? NOW,
+    boundSize: -4,
+    ...patch,
+  };
+}
+
+const short = { kind: "short", productId: 27, symbol: "BTCUSD", size: -2, isolated: true } as const;
+
+function decision(patch: Partial<Parameters<typeof decideManagement>[0]> = {}) {
+  const row = patch.token === undefined ? token() : patch.token;
+  return decideManagement({
+    token: row,
+    lockOk: true,
+    integrityOk: true,
+    readOnlyCycle: false,
+    position: short,
+    orders: "readable",
+    covering: false,
+    lookup: null,
+    now: NOW,
+    ...patch,
+  });
+}
+
+test("stop intent binds only the same confirmed short and never authorizes an entry", () => {
+  const row = token();
+  const intent = boundStop(row);
+  assert.equal(stopIntentBinds(row, intent, { productId: 27, symbol: "BTCUSD", size: -2 }, NOW), true);
+  assert.equal(stopIntentBinds(row, boundStop(row, { productId: 99 }), { productId: 27, symbol: "BTCUSD", size: -2 }, NOW), false);
+  assert.equal(stopIntentBinds(row, boundStop(row, { trialId: "other" }), { productId: 27, symbol: "BTCUSD", size: -2 }, NOW), false);
+  assert.equal(stopIntentBinds(token({ shortGeneration: 2 }), intent, { productId: 27, symbol: "BTCUSD", size: -2 }, NOW), false);
+  assert.equal(parseManagementToken({ ...row, apiKey: "nope" }), null);
+  assert.equal(parseManagementToken({ ...row, entriesAllowed: true }), null);
+  const kept = applyTrial(
+    row,
+    {
+      id: row.trialId,
+      armedAt: row.armedAt,
+      expiresAt: row.expiresAt,
+      killedAt: NOW,
+      releasedAt: row.releasedAt,
+      armedAvailableInr: row.armedAvailableInr,
+      armedTotalInr: row.armedTotalInr,
+    },
+    NOW,
+    "host-1",
+    3,
+  );
+  assert.equal(kept.killedAt, NOW);
+  assert.equal(kept.inflight, null);
+  assert.equal(kept.mode, "manage");
+});
+
+test("unresolved entry inflight blocks every post and NOT_FOUND does not clear it", () => {
+  const row = token({
+    killedAt: NOW,
+    inflight: {
+      role: "entry",
+      clientOrderId: "slentry1",
+      trialId: "current",
+      productId: 27,
+      productSymbol: "BTCUSD",
+      attempt: 0,
+      sentAt: NOW,
+      shortGeneration: 1,
+      stopPriceUsd: 11,
+    },
+  });
+  const missing = decision({ token: row, lookup: "not-found" });
+  assert.equal(missing.clearInflight, false);
+  assert.equal(missing.post, "none");
+  assert.equal(missing.entryAuthorized, false);
+  assert.equal(missing.phrase, KILL_ENTRY_UNKNOWN);
+  const unknown = decision({ token: { ...row, killedAt: null }, lookup: "unavailable" });
+  assert.equal(unknown.phrase, ENTRY_OUTCOME_UNKNOWN);
+  assert.equal(unknown.post, "none");
+  const found = decision({ token: { ...row, killedAt: null }, lookup: "found-terminal" });
+  assert.equal(found.clearInflight, true);
+  assert.equal(found.post, "none");
+  assert.match(found.phrase ?? "", /No stop or entry/);
+  assert.equal(classifyClientLookup(null, "slentry1"), "not-found");
+  assert.equal(classifyClientLookup({ success: false }, "slentry1"), "unavailable");
+  assert.equal(
+    classifyClientLookup({ success: true, result: { client_order_id: "slentry1", state: "closed" } }, "slentry1"),
+    "found-terminal",
+  );
+});
+
+test("stop and flatten inflight are not retried, and a visible cover or a flat read can clear them", () => {
+  const stop = token({
+    inflight: {
+      role: "stop",
+      clientOrderId: "sls1",
+      trialId: "current",
+      productId: 27,
+      productSymbol: "BTCUSD",
+      attempt: 0,
+      sentAt: NOW,
+      shortGeneration: 1,
+    },
+  });
+  const missed = decision({ token: stop, lookup: "not-found", covering: false });
+  assert.equal(missed.clearInflight, false);
+  assert.equal(missed.post, "none");
+  assert.equal(missed.phrase, STOP_OUTCOME_UNKNOWN);
+  const covered = decision({ token: stop, covering: true });
+  assert.equal(covered.clearInflight, true);
+  assert.equal(covered.post, "none");
+  const flatInflight = token({
+    inflight: {
+      role: "flat",
+      clientOrderId: "slf1",
+      trialId: "current",
+      productId: 27,
+      productSymbol: "BTCUSD",
+      attempt: 1,
+      sentAt: NOW,
+      shortGeneration: 1,
+    },
+  });
+  const notFlat = decision({ token: flatInflight, lookup: "not-found" });
+  assert.equal(notFlat.phrase, FLATTEN_OUTCOME_UNKNOWN);
+  assert.equal(notFlat.clearInflight, false);
+  const killedFlat = decision({ token: { ...flatInflight, killedAt: NOW }, lookup: "not-found" });
+  assert.equal(killedFlat.phrase, KILL_FLATTEN_UNKNOWN);
+  const flat = decision({ token: flatInflight, position: { kind: "flat" }, lookup: "not-found" });
+  assert.equal(flat.clearInflight, true);
+  assert.equal(flat.post, "none");
+});
+
+test("a missing, expired, or mismatched stop never flattens, and a fresh short still restores", () => {
+  const row = token({ stopIntent: boundStop(token()) });
+  const restore = decision({ token: row });
+  assert.equal(restore.post, "stop");
+  assert.equal(restore.entryAuthorized, false);
+  const stale = decision({ token: { ...row, lastSuccessfulDbReadAt: NOW - 7 * 86_400_000, expiresAt: NOW - 86_400_000 } });
+  assert.equal(stale.post, "stop");
+  const missing = decision({ token: token({ stopIntent: null }) });
+  assert.equal(missing.post, "none");
+  assert.match(missing.phrase ?? "", /NO VALID STOP INTENT/);
+  const other = decision({
+    token: token({ stopIntent: boundStop(token(), { productId: 99, productSymbol: "ETHUSD" }) }),
+  });
+  assert.equal(other.post, "none");
+  const long = decision({ position: { kind: "long", productId: 27, symbol: "BTCUSD" } });
+  assert.equal(long.post, "none");
+  assert.match(long.phrase ?? "", /NOT A SINGLE SHORT/);
+  const second = decision({
+    position: { kind: "short", productId: 99, symbol: "ETHUSD", size: -1, isolated: true },
+  });
+  assert.match(second.phrase ?? "", /DOES NOT MATCH/);
+  const unknown: PositionView = { kind: "unknown" };
+  const hidden = decision({ position: unknown });
+  assert.equal(hidden.post, "none");
+  assert.match(hidden.phrase ?? "", /Not treated as flat/);
+  const flatBook = decision({ position: { kind: "flat" }, token: row });
+  assert.equal(flatBook.post, "none");
+  assert.equal(flatBook.entryAuthorized, false);
+  const readonly = decision({ token: row, readOnlyCycle: true });
+  assert.equal(readonly.post, "none");
+  assert.match(readonly.phrase ?? "", /READ ONLY/);
+  const killed = decision({ token: { ...row, killedAt: NOW }, orders: "unknown", covering: null });
+  assert.equal(killed.phrase, KILL_BOOK_UNREADABLE);
+  assert.equal(killed.post, "none");
+});
+
+test("a stable stop id does not change every minute", () => {
+  const first = stableStopClientId("current", 27, 1);
+  assert.equal(first, stableStopClientId("current", 27, 1));
+  assert.notEqual(first, stableStopClientId("current", 27, 2));
+  assert.ok(first.length <= 32);
+  assert.ok(first.startsWith("sls"));
+});
+
+function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
+  return {
+    apiBase: "https://api.india.delta.exchange",
+    now: NOW,
+    cycleBucket: 1,
+    trialId: "current",
+    entriesAllowed: false,
+    kill: false,
+    armedAvailableInr: 100_000,
+    armedTotalInr: 250_000,
+    heldSymbol: "BTCUSD",
+    heldStopUsd: 11,
+    tickSize: null,
+    symbol: "BTCUSD",
+    productId: 27,
+    settlingAsset: "USD",
+    quotingAsset: "USD",
+    contractType: "perpetual_futures",
+    notionalType: "vanilla",
+    tradable: true,
+    tradableReason: null,
+    entryUsd: 10,
+    stopUsd: 11,
+    takeProfitUsd: null,
+    contractValue: 1,
+    initialMargin: 0.5,
+    exchangeLeverageCap: 2,
+    configuredLeverageCap: 2,
+    feeRate: 0.0005,
+    fundingRate: 0,
+    slippageBps: 5,
+    minQty: 1,
+    maxQty: null,
+    riskApproved: false,
+    riskApprovedQty: 0,
+    ...patch,
+  };
+}
+
+function ok(result: unknown) {
+  return { success: true, result };
+}
+
+function scripted(handler: (call: LiveCall) => unknown) {
+  const calls: LiveCall[] = [];
+  return {
+    calls,
+    exchange: {
+      async call(input: LiveCall) {
+        calls.push(input);
+        const custom = handler(input);
+        if (custom !== undefined) return custom;
+        if (input.path === "/v2/sub_accounts") return ok([{ id: 42, margin_mode: "isolated", is_sub_account: false }]);
+        if (input.path === "/v2/wallet/balances") {
+          return ok([{ asset_symbol: "INR", available_balance: "100000", balance: "250000", user_id: 42 }]);
+        }
+        return ok(null);
+      },
+    },
+  };
+}
+
+const shortRow = {
+  product_id: 27,
+  product_symbol: "BTCUSD",
+  size: -2,
+  margin_mode: "isolated",
+  entry_price: "10",
+  mark_price: "10",
+  contract_value: "1",
+};
+
+test("entries and risk off still restore a stop from the fresh size and do not sell or change leverage", async () => {
+  let stopSize = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: "stop", stop_order_type: "stop_loss_order", reduce_only: "true", side: "buy", size: stopSize, state: "pending" }] : []);
+    if (call.body?.stop_order_type === "stop_loss_order") {
+      stopSize = Number(call.body.size);
+      return ok({ id: 8 });
+    }
+    return undefined;
+  });
+  const report = await runLiveSession(
+    book.exchange,
+    intent({ shortGeneration: 4, entriesAllowed: false, riskApproved: false }),
+  );
+  assert.equal(report.status, "stop-restored");
+  assert.equal(stopSize, 2);
+  assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
+  assert.equal(book.calls.some((call) => String(call.path).includes("leverage")), false);
+  const stop = book.calls.find((call) => call.body?.stop_order_type === "stop_loss_order");
+  assert.equal(stop?.body?.client_order_id, stableStopClientId("current", 27, 4));
+});
+
+test("a missing stop intent does not flatten when management says manual", async () => {
+  const book = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    return undefined;
+  });
+  const report = await runLiveSession(
+    book.exchange,
+    intent({ stopUsd: null, heldStopUsd: null, onMissingStop: "manual" }),
+  );
+  assert.equal(report.status, "unprotected");
+  assert.match(report.alert ?? "", /NO VALID STOP INTENT/);
+  assert.equal(book.calls.some((call) => call.method === "POST"), false);
+});
+
+test("an unresolved entry allows the entry post and blocks the stop and any flatten in that cycle", async () => {
+  let armed = false;
+  const book = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    if (call.path.startsWith("/v2/orders/client_order_id/")) return ok(null);
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.path === "/v2/positions") return ok({ size: -2, product_id: 27, product_symbol: "BTCUSD", entry_price: "10" });
+    if (call.body?.side === "sell") return ok({ id: 7, size: 2, unfilled_size: 0 });
+    return undefined;
+  });
+  const report = await runLiveSession(
+    book.exchange,
+    intent({
+      entriesAllowed: true,
+      riskApproved: true,
+      riskApprovedQty: 10_000,
+      authorizePost: async (post) => {
+        if (armed) return false;
+        if (post.role !== "entry") return false;
+        armed = true;
+        return true;
+      },
+    }),
+  );
+  assert.equal(book.calls.filter((call) => call.body?.side === "sell").length, 1);
+  assert.equal(book.calls.some((call) => call.body?.stop_order_type === "stop_loss_order"), false);
+  assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc" && call.body?.side === "buy"), false);
+  assert.notEqual(report.status, "protected");
+  assert.equal(report.positionSize, -2);
+});
+
+test("shutdown waits until the live lock is idle", async () => {
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let idle = false;
+  const running = withLiveLock(async () => {
+    await gate;
+  });
+  const waiting = whenLiveLockIdle().then(() => {
+    idle = true;
+  });
+  await Promise.resolve();
+  assert.equal(idle, false);
+  release?.();
+  await running;
+  await waiting;
+  assert.equal(idle, true);
+});
+
+async function tempState(): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), "shortline-state-"));
+  await chmod(dir, 0o700);
+  return dir;
+}
+
+test("the management lock is exclusive, atomic, and revoked when the inode is replaced", async () => {
+  const dir = await tempState();
+  const previous = process.env.SHORTLINE_STATE_DIR;
+  process.env.SHORTLINE_STATE_DIR = dir;
+  const held = spawn(process.execPath, ["--experimental-strip-types", path.resolve("scripts/shortline-lock-check.ts"), "hold", dir], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    const heard = await new Promise<string>((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("holder did not start")), 5000);
+      held.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        if (buf.includes("HELD")) {
+          clearTimeout(timer);
+          resolve(buf);
+        }
+      });
+      held.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`holder exited ${code}`));
+      });
+    });
+    assert.match(heard, /HELD/);
+    const loser = spawn(process.execPath, ["--experimental-strip-types", path.resolve("scripts/shortline-lock-check.ts"), "busy", dir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const loserCode = await new Promise<number | null>((resolve) => loser.once("exit", resolve));
+    assert.equal(loserCode, 4);
+  } finally {
+    held.kill();
+    await new Promise((resolve) => held.once("exit", resolve));
+    if (previous == null) delete process.env.SHORTLINE_STATE_DIR;
+    else process.env.SHORTLINE_STATE_DIR = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  const owned = await tempState();
+  process.env.SHORTLINE_STATE_DIR = owned;
+  try {
+    const first = await acquireManagementAuthority(owned);
+    assert.equal(first.ok, true);
+    const row = token({ stopIntent: boundStop(token()) });
+    assert.equal(await writeManagementToken(owned, row), true);
+    const lock = path.join(owned, "management-token.lock");
+    const before = await lstat(lock);
+    assert.equal(await writeManagementToken(owned, { ...row, killedAt: NOW }), true);
+    const after = await lstat(lock);
+    assert.equal(before.ino, after.ino);
+    const names = await readdir(owned);
+    assert.equal(names.some((name) => name.includes(".tmp.")), false);
+    const read = await readManagementToken(owned);
+    assert.equal(read?.killedAt, NOW);
+    assert.equal(read?.stopIntent?.stopPriceUsd, 11);
+    await writeManagementToken(owned, {
+      ...row,
+      inflight: {
+        role: "entry",
+        clientOrderId: "slentrycrash",
+        trialId: "current",
+        productId: 27,
+        productSymbol: "BTCUSD",
+        attempt: 0,
+        sentAt: NOW,
+        shortGeneration: 1,
+      },
+    });
+    await releaseManagementAuthority();
+    const restarted = await acquireManagementAuthority(owned);
+    assert.equal(restarted.ok, true);
+    const crashed = await readManagementToken(owned);
+    assert.equal(crashed?.inflight?.clientOrderId, "slentrycrash");
+    const unresolved = decideManagement({
+      token: crashed,
+      lockOk: true,
+      integrityOk: true,
+      readOnlyCycle: false,
+      position: short,
+      orders: "readable",
+      covering: false,
+      lookup: "not-found",
+      now: NOW,
+    });
+    assert.equal(unresolved.clearInflight, false);
+    assert.equal(unresolved.post, "none");
+    assert.equal(await gateOutagePost({
+      role: "entry",
+      clientOrderId: "nope",
+      productId: 27,
+      productSymbol: "BTCUSD",
+      attempt: 0,
+      trialId: "current",
+      shortGeneration: 1,
+      databaseAvailable: false,
+    }), false);
+  } finally {
+    await releaseManagementAuthority();
+    delete process.env.SHORTLINE_STATE_DIR;
+    await rm(owned, { recursive: true, force: true });
+  }
+});
+
+test("an unsafe directory or a replaced lock does not resume management", async () => {
+  const loose = await tempState();
+  await chmod(loose, 0o777);
+  const looseResult = await acquireManagementAuthority(loose);
+  assert.equal(looseResult.ok, false);
+  await rm(loose, { recursive: true, force: true });
+
+  const real = await tempState();
+  const link = await mkdtemp(path.join(tmpdir(), "shortline-link-"));
+  const linked = path.join(link, "state");
+  await symlink(real, linked);
+  const linkResult = await acquireManagementAuthority(linked);
+  assert.equal(linkResult.ok, false);
+  await rm(link, { recursive: true, force: true });
+  await rm(real, { recursive: true, force: true });
+
+  const replaced = await tempState();
+  const child = spawn(process.execPath, ["--experimental-strip-types", path.resolve("scripts/shortline-lock-check.ts"), "replace", replaced], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    output += chunk.toString("utf8");
+  });
+  const code = await new Promise<number | null>((resolve) => child.once("exit", resolve));
+  assert.equal(code, 0);
+  assert.match(output, /REVOKED/);
+  assert.doesNotMatch(output, /REACQUIRED/);
+  await rm(replaced, { recursive: true, force: true });
+});
+
+test("a database outage restores the bound stop at the fresh size and does not enter or flatten", async () => {
+  const dir = await tempState();
+  const previous = process.env.SHORTLINE_STATE_DIR;
+  process.env.SHORTLINE_STATE_DIR = dir;
+  try {
+    assert.equal((await acquireManagementAuthority(dir)).ok, true);
+    const row = token({ stopIntent: boundStop(token()), confirmedShortSize: -4 });
+    assert.equal(await writeManagementToken(dir, row), true);
+    let stopSize = 0;
+    const book = scripted((call) => {
+      if (call.path === "/v2/positions/margined") return ok([shortRow]);
+      if (call.body?.stop_order_type === "stop_loss_order") {
+        stopSize = Number(call.body.size);
+        return ok({ id: 8 });
+      }
+      if (call.path === "/v2/orders" && call.method === "GET") {
+        return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: "stop", stop_order_type: "stop_loss_order", reduce_only: "true", side: "buy", size: stopSize, state: "open" }] : []);
+      }
+      return undefined;
+    });
+    const restored = await runOutageManagement({
+      now: NOW,
+      exchange: book.exchange,
+      readOnly: false,
+      databaseAvailable: false,
+    });
+    assert.equal(restored.posted, true);
+    assert.equal(stopSize, 2);
+    assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
+    assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc"), false);
+    const saved = await readManagementToken(dir);
+    assert.equal(saved?.inflight?.role, "stop");
+    assert.equal(saved?.inflight?.clientOrderId, stableStopClientId("current", 27, 1));
+
+    const flatBook = scripted((call) => {
+      if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return ok([]);
+      return undefined;
+    });
+    await writeManagementToken(dir, token({ confirmedShortSize: null, stopIntent: null, productId: 27, productSymbol: "BTCUSD" }));
+    const flat = await runOutageManagement({ now: NOW, exchange: flatBook.exchange, readOnly: false, databaseAvailable: false });
+    assert.equal(flat.posted, false);
+    assert.equal(flatBook.calls.some((call) => call.method === "POST"), false);
+
+    await writeManagementToken(dir, token({ stopIntent: null }));
+    const naked = scripted((call) => {
+      if (call.path === "/v2/positions/margined") return ok([shortRow]);
+      if (call.path === "/v2/orders") return ok([]);
+      return undefined;
+    });
+    const manual = await runOutageManagement({ now: NOW, exchange: naked.exchange, readOnly: false, databaseAvailable: false });
+    assert.equal(manual.posted, false);
+    assert.match(manual.phrase ?? "", /NO VALID STOP INTENT/);
+    assert.equal(naked.calls.some((call) => call.method === "POST"), false);
+
+    const quiet = await runOutageManagement({ now: NOW, exchange: naked.exchange, readOnly: true, databaseAvailable: false });
+    assert.match(quiet.phrase ?? "", /READ ONLY/);
+    assert.equal(quiet.posted, false);
+    assert.equal(stateDirFromEnv(), dir);
+  } finally {
+    await releaseManagementAuthority();
+    if (previous == null) delete process.env.SHORTLINE_STATE_DIR;
+    else process.env.SHORTLINE_STATE_DIR = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

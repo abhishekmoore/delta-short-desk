@@ -154,8 +154,20 @@ export function DeskDashboard({
         </p>
       ) : null}
 
-      {live?.manualIntervention || live?.lastStatus === "unprotected" || live?.alert ? (
+      {live?.manualIntervention ||
+      live?.databaseUnavailable ||
+      live?.observeOnly ||
+      live?.authorityRevoked ||
+      live?.auditUnsaved ||
+      live?.lastStatus === "unprotected" ||
+      live?.lastStatus === "stale" ||
+      live?.lastStatus === "kill-latched" ||
+      live?.alert ? (
         <p className="mt-4 rounded-desk border border-short bg-short px-4 py-3 text-sm text-white">
+          {live?.databaseUnavailable ? "Database unavailable. New entries are disabled. " : ""}
+          {live?.observeOnly ? "Observe only. No management order was sent. " : ""}
+          {live?.authorityRevoked ? "Management authority revoked. " : ""}
+          {live?.auditUnsaved ? "Audit was not saved. " : ""}
           {live?.manualIntervention ? "Manual intervention required. " : ""}
           {live?.alert ?? "UNPROTECTED: the exchange still shows an open short."}
         </p>

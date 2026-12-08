@@ -11,6 +11,12 @@ import { clearHaltFlag, loadBook, loadRuntime, loadSnapshot, saveCycle } from ".
 import { resolveConfig, type DeskView, type RuntimeSnapshot } from "./types.ts";
 import { coldView } from "./view.ts";
 import { beginLiveExecution, endLiveExecution, withLiveLock } from "./live/lock.ts";
+import { consumeReadOnlyCycle, currentLeaseEpoch, renewAdminLease, setDeskMonitor } from "./live/authority.ts";
+import { createDeltaExchange } from "./live/http.ts";
+import { runOutageManagement } from "./live/outage.ts";
+import { applyTrial } from "./live/token.ts";
+import { managementAuthorityRevoked, managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./live/token-store.ts";
+import { INDIA_API_ORIGIN } from "./live/product.ts";
 
 let specCache: { at: number; rows: Record<string, unknown>[] } | null = null;
 
@@ -39,15 +45,22 @@ export function acknowledgeHalt(): Promise<DeskView> {
 
 async function readSnapshot(): Promise<DeskView> {
   const config = resolveConfig(process.env);
-  const runtime = await loadRuntime().catch(() => emptyRuntime());
-  const cached = await loadSnapshot().catch(() => null);
+  let persistenceOk = true;
+  const runtime = await loadRuntime().catch(() => {
+    persistenceOk = false;
+    return emptyRuntime();
+  });
+  const cached = await loadSnapshot().catch(() => {
+    persistenceOk = false;
+    return null;
+  });
   if (cached) {
     const check = assessHealth({
       runtime,
       now: Date.now(),
       intervalMs: config.cycleIntervalMs,
       openUnverified: cached.positions.filter((position) => position.state === "UNVERIFIED").length,
-      persistenceOk: true,
+      persistenceOk,
     });
     return {
       ...cached,
@@ -60,7 +73,7 @@ async function readSnapshot(): Promise<DeskView> {
       },
     };
   }
-  return coldView(config, runtime);
+  return coldView(config, runtime, persistenceOk);
 }
 
 async function execute(allowDiscovery: boolean): Promise<DeskView> {
@@ -91,7 +104,7 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
       now,
       allowDiscovery,
       runtime,
-      paperFill: gate.paperFill,
+    paperFill: trialLoaded && gate.paperFill,
       loadBook: () => loadBook(config.startingEquity),
       save: (book, nextView, next) => saveCycle(book, nextView, next),
       fetchTickers: () => fetchTickers(config.apiBase),
@@ -116,14 +129,51 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
     trialLoaded,
     manageExchange: gate.manageExchange,
   });
-  if (follow.runExchange && trial) {
+  const readOnly = consumeReadOnlyCycle();
+  const dir = stateDirFromEnv();
+  if (trial && trialLoaded && dir && managementLockHeld()) {
+    const current = await readManagementToken(dir);
+    await writeManagementToken(
+      dir,
+      applyTrial(current, trial, now, process.env.SHORTLINE_LEASE_OWNER ?? null, currentLeaseEpoch() ?? 0),
+    );
+  }
+  if (trialLoaded && currentLeaseEpoch() != null && !(await renewAdminLease())) {
+    setDeskMonitor({
+      databaseUnavailable: false,
+      observeOnly: true,
+      authorityRevoked: false,
+      auditUnsaved: false,
+      phrase: "LEASE LOST. No order was sent.",
+      manual: true,
+    });
+    return view;
+  }
+  const inflight = dir && managementLockHeld() ? (await readManagementToken(dir))?.inflight != null : false;
+  if (!trialLoaded || readOnly || inflight) {
+    const apiKey = process.env.DELTA_API_KEY?.trim() ?? "";
+    const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
+    const exchange = apiKey && apiSecret ? createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret }) : null;
+    const outage = await runOutageManagement({ now, exchange, readOnly, databaseAvailable: trialLoaded });
+    setDeskMonitor({
+      databaseUnavailable: !trialLoaded,
+      observeOnly: outage.observeOnly,
+      authorityRevoked: managementAuthorityRevoked() || (outage.phrase?.startsWith("LOCK INTEGRITY FAILED") ?? false),
+      auditUnsaved: false,
+      phrase: !trialLoaded && !outage.phrase ? "DATABASE UNAVAILABLE. New entries are disabled." : outage.phrase,
+      manual: outage.manual || !trialLoaded,
+    });
+  } else if (follow.runExchange && trial) {
+    setDeskMonitor({ databaseUnavailable: false, observeOnly: false, phrase: null, manual: false });
     beginLiveExecution();
     try {
       await maybeRunLive({ view, trial, now, blockNewEntries: follow.blockNewEntries });
     } catch (error) {
       await auditLive("live-error", {
         message: error instanceof Error ? error.message : "Live pass failed. No further order was sent by this cycle.",
-      }).catch(() => undefined);
+      }).catch(() => {
+        setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. The exchange call was not repeated." });
+      });
     } finally {
       endLiveExecution();
     }

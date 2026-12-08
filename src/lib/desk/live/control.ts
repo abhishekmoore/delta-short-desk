@@ -9,6 +9,17 @@ import { probeAccount } from "./probe.ts";
 import { liveExecutionInFlight, withLiveLock } from "./lock.ts";
 import { loadRuntime } from "../store.ts";
 import { resolveConfig } from "../types.ts";
+import { peekDeskMonitor, renewAdminLease, setDeskMonitor, currentLeaseEpoch } from "./authority.ts";
+import { runOutageManagement } from "./outage.ts";
+import { applyTrial } from "./token.ts";
+import {
+  localLeaseOwner,
+  managementAuthorityRevoked,
+  managementLockHeld,
+  readManagementToken,
+  stateDirFromEnv,
+  writeManagementToken,
+} from "./token-store.ts";
 
 export type LivePanel = {
   mode: "PAPER" | "LIVE";
@@ -45,6 +56,11 @@ export type LivePanel = {
   openPnlInr: number | null;
   walletLossInr: number | null;
   inrPerUsd: number | null;
+  databaseUnavailable: boolean;
+  observeOnly: boolean;
+  authorityRevoked: boolean;
+  auditUnsaved: boolean;
+  managementPhrase: string | null;
 };
 
 function keysPresent(): boolean {
@@ -105,7 +121,13 @@ function killIntent(trial: TrialRow, now: number): LiveIntent {
 }
 
 export async function livePanel(now = Date.now()): Promise<LivePanel> {
-  const trial = await loadTrial().catch(() => null);
+  let trial: TrialRow | null = null;
+  let databaseReadFailed = false;
+  try {
+    trial = await loadTrial();
+  } catch {
+    databaseReadFailed = true;
+  }
   const gate = assessTrial({
     unlock: process.env.DESK_LIVE_UNLOCK,
     trial,
@@ -121,24 +143,38 @@ export async function livePanel(now = Date.now()): Promise<LivePanel> {
     staleAfterMs,
     heartbeatAt: runtime?.heartbeatAt ?? null,
   });
-  const payload = execution.usePassFields && execution.pass ? execution.pass : {};
+  const monitor = peekDeskMonitor();
+  const databaseUnavailable = databaseReadFailed || monitor.databaseUnavailable;
+  const payload = execution.usePassFields && execution.pass && !databaseUnavailable ? execution.pass : {};
   const shown = trial && trial.releasedAt == null ? trial : null;
+  let positionStatus = execution.positionStatus;
+  let stopConfirmed = execution.stopConfirmed;
+  let manualIntervention = execution.manualIntervention || monitor.manual || databaseUnavailable;
+  const alert = [monitor.phrase, execution.alert].filter((item): item is string => Boolean(item)).join(" ") || null;
+  if (databaseUnavailable || monitor.observeOnly || monitor.authorityRevoked || monitor.auditUnsaved || execution.executionResult === "stale") {
+    stopConfirmed = false;
+    positionStatus = "unconfirmed";
+    manualIntervention = true;
+  }
+  const reasons = databaseUnavailable
+    ? ["Database unavailable. New entries are disabled.", ...gate.reasons]
+    : gate.reasons;
   return {
     mode: gate.mode,
-    entriesAllowed: gate.entriesAllowed,
+    entriesAllowed: databaseUnavailable ? false : gate.entriesAllowed,
     unlockConfigured: process.env.DESK_LIVE_UNLOCK === UNLOCK_VALUE,
     credentialsConfigured: keysPresent(),
     armedAt: shown ? new Date(shown.armedAt).toISOString() : null,
     expiresAt: shown ? new Date(shown.expiresAt).toISOString() : null,
     secondsLeft: shown ? Math.max(0, Math.ceil((shown.expiresAt - now) / 1000)) : null,
     killed: shown?.killedAt != null,
-    reasons: gate.reasons,
+    reasons,
     lastStatus: execution.executionResult,
     lastError: execution.lastError,
     executionAt: execution.executionAt,
-    positionStatus: execution.positionStatus,
-    stopConfirmed: execution.stopConfirmed,
-    manualIntervention: execution.manualIntervention,
+    positionStatus,
+    stopConfirmed,
+    manualIntervention,
     walletAvailableInr: numOrNull(payload.walletAvailableInr) ?? (shown ? shown.armedAvailableInr : null),
     marginInr: numOrNull(payload.marginInr),
     notionalInr: numOrNull(payload.notionalInr),
@@ -150,14 +186,19 @@ export async function livePanel(now = Date.now()): Promise<LivePanel> {
     takeProfitUsd: numOrNull(payload.takeProfitUsd),
     realizedPnlUsd: numOrNull(payload.realizedPnlUsd),
     unrealizedPnlUsd: numOrNull(payload.unrealizedPnlUsd),
-    positionSymbol: execution.positionSymbol,
-    positionSize: execution.positionSize,
-    alert: execution.alert,
+    positionSymbol: positionStatus === "unconfirmed" ? null : execution.positionSymbol,
+    positionSize: positionStatus === "unconfirmed" ? null : execution.positionSize,
+    alert,
     plannedLossInr: numOrNull(payload.plannedLossInr),
     marginMode: textOrNull(payload.marginMode),
     openPnlInr: numOrNull(payload.openPnlInr),
     walletLossInr: numOrNull(payload.walletLossInr),
     inrPerUsd: numOrNull(payload.inrPerUsd),
+    databaseUnavailable,
+    observeOnly: monitor.observeOnly,
+    authorityRevoked: monitor.authorityRevoked || managementAuthorityRevoked(),
+    auditUnsaved: monitor.auditUnsaved,
+    managementPhrase: monitor.phrase,
   };
 }
 
@@ -199,13 +240,57 @@ export async function killLiveTrial(confirm: string, now = Date.now()): Promise<
 
 async function killLiveTrialLocked(confirm: string, now: number): Promise<LivePanel> {
   if (confirm !== KILL_PHRASE) throw new Error("Type KILL LIVE to stop. Nothing was sent.");
-  const trial = await loadTrial();
-  if (!trial || trial.releasedAt != null) throw new Error("No live trial is armed.");
-  await saveTrial({ ...trial, killedAt: now });
-  await auditLive("kill", { at: new Date(now).toISOString() });
+  let trial: TrialRow | null = null;
+  let trialLoaded = true;
+  try {
+    trial = await loadTrial();
+  } catch {
+    trialLoaded = false;
+  }
+  if (trialLoaded && !(await renewAdminLease())) {
+    throw new Error("Worker lease was lost. Nothing was sent.");
+  }
+  if (trialLoaded) {
+    if (!trial || trial.releasedAt != null) throw new Error("No live trial is armed.");
+    await saveTrial({ ...trial, killedAt: now });
+    await auditLive("kill", { at: new Date(now).toISOString() }).catch(() => {
+      setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. The kill latch was still written." });
+    });
+  }
+  const dir = stateDirFromEnv();
+  if (dir) {
+    if (!managementLockHeld()) throw new Error("Management lock is not held. No order was sent.");
+    const current = await readManagementToken(dir);
+    const next = trial
+      ? applyTrial(
+          current,
+          { ...trial, killedAt: now },
+          now,
+          process.env.SHORTLINE_LEASE_OWNER ?? localLeaseOwner(),
+          currentLeaseEpoch() ?? 0,
+        )
+      : current
+        ? { ...current, killedAt: now }
+        : null;
+    if (!next || !(await writeManagementToken(dir, next))) {
+      throw new Error("Kill was not latched on the management token. No order was sent.");
+    }
+  } else if (!trialLoaded) {
+    throw new Error("Database unavailable and no management lock is held. No order was sent.");
+  }
   const apiKey = process.env.DELTA_API_KEY?.trim() ?? "";
   const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
-  if (apiKey && apiSecret) {
+  if (apiKey && apiSecret && dir && managementLockHeld()) {
+    const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
+    const outage = await runOutageManagement({ now, exchange, readOnly: false, databaseAvailable: trialLoaded });
+    setDeskMonitor({
+      databaseUnavailable: !trialLoaded,
+      observeOnly: outage.observeOnly,
+      phrase: outage.phrase,
+      manual: outage.manual || !trialLoaded,
+      authorityRevoked: managementAuthorityRevoked(),
+    });
+  } else if (apiKey && apiSecret && trial) {
     try {
       const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
       const last = await loadLastAudit("live-pass").catch(() => null);
@@ -223,6 +308,8 @@ async function killLiveTrialLocked(confirm: string, now: number): Promise<LivePa
     } catch (error) {
       await auditLive("live-error", {
         message: error instanceof Error ? error.message : "Kill flatten failed. The next worker cycle will retry.",
+      }).catch(() => {
+        setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. The kill was not repeated." });
       });
     }
   }
@@ -235,8 +322,19 @@ export async function returnToPaper(confirm: string, now = Date.now()): Promise<
 
 async function returnToPaperLocked(confirm: string, now: number): Promise<LivePanel> {
   if (confirm !== PAPER_PHRASE) throw new Error("Type RETURN TO PAPER. Nothing was sent.");
-  const trial = await loadTrial();
+  let trial: TrialRow | null = null;
+  try {
+    trial = await loadTrial();
+  } catch {
+    throw new Error("Database unavailable. Return to paper was not applied. Management continues.");
+  }
+  if (!(await renewAdminLease())) throw new Error("Worker lease was lost. Nothing was sent.");
   if (!trial || trial.releasedAt != null) return livePanel(now);
+  const dir = stateDirFromEnv();
+  const token = dir && managementLockHeld() ? await readManagementToken(dir) : null;
+  if (token?.inflight) {
+    throw new Error("An exchange request is unresolved. Return to paper was not applied. Management continues.");
+  }
   const apiKey = process.env.DELTA_API_KEY?.trim() ?? "";
   const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
   let exchangeSizes: number[] | null = null;
@@ -265,7 +363,15 @@ async function returnToPaperLocked(confirm: string, now: number): Promise<LivePa
     executionInFlight: liveExecutionInFlight(),
   });
   if (!decision.ok) throw new Error(decision.error);
+  if (dir && managementLockHeld()) {
+    const current = token ?? (await readManagementToken(dir));
+    if (current && !(await writeManagementToken(dir, { ...current, releasedAt: now }))) {
+      throw new Error("Management token was not updated. Return to paper was not applied.");
+    }
+  }
   await saveTrial({ ...trial, releasedAt: now });
-  await auditLive("paper", { at: new Date(now).toISOString() });
+  await auditLive("paper", { at: new Date(now).toISOString() }).catch(() => {
+    setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. Paper release was still written." });
+  });
   return livePanel(now);
 }

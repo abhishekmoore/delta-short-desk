@@ -55,7 +55,8 @@ export function closeAlreadyWorking(orders: readonly WorkingClose[], productId: 
 /**
  * Signal, candle, and database failures do not authorize an entry.
  * An armed trial still reconciles the exchange after a signal failure.
- * A database outage fails closed: the trial row is the only proof a session exists.
+ * A database outage does not authorize an entry. Management of a confirmed
+ * short is the outage manager's decision, not this flag.
  */
 export function liveFollowUp(input: {
   signalFailed: boolean;
