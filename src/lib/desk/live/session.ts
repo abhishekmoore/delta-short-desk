@@ -326,17 +326,18 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
         if (!position) {
           return unknownBook(`Real-time API shows exposure in ${symbol}, but the margined book has no matching position details. No order was sent.`);
         }
+        const knownPosition = position;
         const row = Array.isArray(rawPosition) ? rawPosition[0] : rawPosition;
         if (!row || typeof row !== "object" || Array.isArray(row)) {
-          return unknownBook(`Real-time position details for ${position.symbol} were unreadable. No order was sent.`);
+          return unknownBook(`Real-time position details for ${knownPosition.symbol} were unreadable. No order was sent.`);
         }
         const entry = Number((row as Record<string, unknown>).entry_price);
         if (!Number.isFinite(entry) || !(entry > 0)) {
-          return unknownBook(`Real-time entry price for ${position.symbol} was missing. No order was sent.`);
+          return unknownBook(`Real-time entry price for ${knownPosition.symbol} was missing. No order was sent.`);
         }
-        const rawTicker = await call({ method: "GET", path: `/v2/tickers/${encodeURIComponent(position.symbol)}` });
+        const rawTicker = await call({ method: "GET", path: `/v2/tickers/${encodeURIComponent(knownPosition.symbol)}` });
         if (!rawTicker || typeof rawTicker !== "object" || Array.isArray(rawTicker)) {
-          return unknownBook(`Live mark ticker for ${position.symbol} was unreadable. No order was sent.`);
+          return unknownBook(`Live mark ticker for ${knownPosition.symbol} was unreadable. No order was sent.`);
         }
         const ticker = rawTicker as Record<string, unknown>;
         const mark = Number(ticker.mark_price);
@@ -347,9 +348,9 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
           !Number.isFinite(mark) || !(mark > 0) ||
           !Number.isFinite(age) || age < -5_000 || age > 10_000
         ) {
-          return unknownBook(`Live mark ticker for ${position.symbol} is missing or stale. No order was sent.`);
+          return unknownBook(`Live mark ticker for ${knownPosition.symbol} is missing or stale. No order was sent.`);
         }
-        refreshed.push({ ...position, size, entryPrice: entry, markPrice: mark });
+        refreshed.push({ ...knownPosition, size, entryPrice: entry, markPrice: mark });
       } catch {
         return unknownBook(`Real-time position or mark-price read failed for ${position.symbol}. No order was sent.`);
       }
@@ -680,7 +681,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   };
 
   const confirmStop = async (
-    position: { productId: number; size: number; symbol: string },
+    position: ExchangePosition,
   ): Promise<"covered" | "absent" | "unknown"> => {
     const readable = (
       book: { ok: true; truncated: boolean; orders: RestingOrder[] } | { ok: false; truncated: false; orders: [] },
