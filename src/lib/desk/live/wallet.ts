@@ -43,7 +43,8 @@ export function selectInrFuturesWallet(rows: unknown): FuturesWallet | { error: 
 
 function fromRow(row: Row, asset: "INR" | "USD"): FuturesWallet | { error: string } {
   const native = Number(row.available_balance);
-  const nativeTotal = Number(row.balance);
+  const totalMissing = row.balance == null || (typeof row.balance === "string" && row.balance.trim() === "");
+  const nativeTotal = totalMissing ? Number.NaN : Number(row.balance);
   const userId = Number(row.user_id);
   if (!Number.isFinite(native) || !(native > 0)) {
     return { error: `${asset} available_balance is missing or zero.` };
