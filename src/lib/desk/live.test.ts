@@ -99,7 +99,12 @@ function scripted(handler: (call: LiveCall) => unknown | undefined) {
         calls.push(input);
         const custom = handler(input);
         if (custom !== undefined) {
-          if (input.path === "/v2/wallet/transactions") return custom;
+          if (input.path === "/v2/wallet/transactions") {
+          const value = custom as Record<string, unknown>;
+          return value && typeof value === "object" && "success" in value
+            ? custom
+            : { success: true, ...value };
+        }
           return { success: true, result: custom };
         }
         if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
