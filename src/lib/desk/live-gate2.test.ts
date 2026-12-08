@@ -683,13 +683,12 @@ test("database outage refuses to invent a contract tick size for a missing stop"
       readOnly: false,
       databaseAvailable: false,
     });
-    assert.equal(restored.posted, true, JSON.stringify(restored));
-    assert.equal(stopSize, 2);
-    assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
-    assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc"), false);
+    assert.equal(restored.posted, false, JSON.stringify(restored));
+    assert.equal(restored.manual, true);
+    assert.equal(stopSize, 0);
+    assert.equal(book.calls.some((call) => call.method === "POST"), false);
     const saved = await readManagementToken(dir);
-    assert.equal(saved?.inflight?.role, "stop");
-    assert.equal(saved?.inflight?.clientOrderId, stableStopClientId("current", 27, 1));
+    assert.equal(saved?.inflight, null);
 
     const flatBook = scripted((call) => {
       if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return ok([]);
