@@ -409,6 +409,7 @@ function scripted(handler: (call: LiveCall) => unknown) {
         const custom = handler(input);
         if (custom !== undefined) return custom;
         if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
+        if (input.path === "/v2/users/trading_preferences") return ok({ user_id: 42 });
         if (input.path === "/v2/sub_accounts") return ok([{ id: 42, margin_mode: "isolated", is_sub_account: false }]);
         if (input.path === "/v2/wallet/balances") {
           return ok([{ asset_symbol: "INR", available_balance: "100000", balance: "250000", user_id: 42 }]);
