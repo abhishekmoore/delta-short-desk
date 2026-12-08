@@ -325,7 +325,7 @@ test("a stop timeout that the exchange accepted is not sent twice and is not fla
     return undefined;
   });
   const report = await runLiveSession(book.exchange, intent({ entriesAllowed: false, heldSymbol: "BTCUSD", heldStopUsd: 110 }));
-  assert.equal(report.status, "stop-restored");
+  assert.equal(report.status, "stop-restored", report.error ?? report.alert ?? "no report details");
   assert.equal(stops, 1);
   assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc"), false);
 });
