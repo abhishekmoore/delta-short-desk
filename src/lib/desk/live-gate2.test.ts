@@ -443,7 +443,7 @@ test("entries and risk off still restore a stop from the fresh size and do not s
     book.exchange,
     intent({ shortGeneration: 4, entriesAllowed: false, riskApproved: false }),
   );
-  assert.equal(report.status, "stop-restored");
+  assert.equal(report.status, "stop-restored", report.error ?? report.alert ?? "no report details");
   assert.equal(stopSize, 2);
   assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
   assert.equal(book.calls.some((call) => String(call.path).includes("leverage")), false);
@@ -683,7 +683,7 @@ test("a database outage restores the bound stop at the fresh size and does not e
       readOnly: false,
       databaseAvailable: false,
     });
-    assert.equal(restored.posted, true);
+    assert.equal(restored.posted, true, JSON.stringify(restored));
     assert.equal(stopSize, 2);
     assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
     assert.equal(book.calls.some((call) => call.body?.time_in_force === "ioc"), false);
