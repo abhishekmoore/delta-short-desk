@@ -339,6 +339,34 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
   assert.equal(stopCoversPosition(currentStop, expectedPosition, expectedStop), true);
 });
 
+test("external wallet cashflows and incomplete transaction history block trial entries", async () => {
+  const external = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "deposit", amount: "1000" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const deposit = await runLiveSession(external.exchange, intent());
+  assert.equal(deposit.status, "blocked");
+  assert.match(deposit.error ?? "", /External or unknown wallet cashflow/);
+  assert.equal(external.calls.some((call) => call.method !== "GET"), false);
+  const txRead = external.calls.find((call) => call.path === "/v2/wallet/transactions");
+  assert.match(txRead?.query ?? "", /start_time=1700000000000000/);
+
+  const paginated = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [], meta: { after: "next-page", before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const incomplete = await runLiveSession(paginated.exchange, intent());
+  assert.equal(incomplete.status, "blocked");
+  assert.match(incomplete.error ?? "", /unreadable or paginated/);
+  assert.equal(paginated.calls.some((call) => call.method !== "GET"), false);
+});
+
 test("a rejected proposal and a non-isolated account never reach the order endpoint", async () => {
   const rejected = scripted((call) => {
     if (call.path === "/v2/profile") return { margin_mode: "isolated" };
