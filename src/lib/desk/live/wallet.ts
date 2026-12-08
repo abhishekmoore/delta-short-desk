@@ -48,9 +48,12 @@ function fromRow(row: Row, asset: "INR" | "USD"): FuturesWallet | { error: strin
   if (!Number.isFinite(native) || !(native > 0)) {
     return { error: `${asset} available_balance is missing or zero.` };
   }
+  if (!Number.isFinite(nativeTotal) || nativeTotal < 0) {
+    return { error: `${asset} balance is missing or invalid. Trial loss cannot be measured.` };
+  }
   if (!Number.isFinite(userId)) return { error: `${asset} wallet has no user id.` };
   const scale = asset === "USD" ? DELTA_INDIA_INR_PER_USD : 1;
-  const totalNative = Number.isFinite(nativeTotal) ? nativeTotal : native;
+  const totalNative = nativeTotal;
   return {
     asset,
     available: native * scale,
