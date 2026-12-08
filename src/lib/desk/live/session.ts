@@ -12,7 +12,7 @@ import {
   type ExchangePosition,
   type RestingOrder,
 } from "./reconcile.ts";
-import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
+import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { DAILY_LOSS_FRACTION, TRIAL_LOSS_CAP_INR, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
@@ -378,9 +378,13 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   let marginError: string | null = null;
   if (wallet) {
     try {
+      const subAccounts = await call({ method: "GET", path: ACCOUNT_MARGIN_PATH });
+      const preferences = await call({ method: "GET", path: ACCOUNT_PREFERENCES_PATH });
       const resolvedMode = marginModeFromSubaccounts(
-        await call({ method: "GET", path: ACCOUNT_MARGIN_PATH }),
+        subAccounts,
         wallet.userId,
+        preferences,
+        process.env.DELTA_MARGIN_MODE_MANUAL_CONFIRMATION,
       );
       if ("marginMode" in resolvedMode) marginMode = resolvedMode.marginMode;
       else marginError = resolvedMode.error;
