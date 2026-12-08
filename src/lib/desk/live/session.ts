@@ -68,6 +68,11 @@ export type LiveIntent = {
   riskApprovedQty: number;
   /** Re-read immediately before an entry POST. True means kill or release won. */
   killLatched?: () => Promise<boolean>;
+  /**
+   * Same worker-lease renew used before a live post. False or a throw blocks
+   * the take-profit. It does not take the inflight slot the stop just claimed.
+   */
+  holdLease?: () => Promise<boolean>;
   /** Outage path must pass "manual" so a missing stop price does not flatten. */
   onMissingStop?: "flatten" | "manual";
   shortGeneration?: number | null;
@@ -969,7 +974,37 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   });
   if (protectedReport.status !== "protected") return protectedReport;
 
-  if (intent.takeProfitUsd != null && intent.takeProfitUsd < intent.entryUsd) {
+  const targetStillAllowed = async (): Promise<boolean> => {
+    if (intent.killLatched) {
+      try {
+        if (await intent.killLatched()) return false;
+      } catch {
+        return false;
+      }
+    }
+    if (intent.holdLease) {
+      try {
+        if (!(await intent.holdLease())) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // The stop above already holds the inflight slot, so this cannot call
+  // gateLivePost. It still re-reads kill and renews the worker lease. The
+  // target is reduce-only. Its response is ignored: a timeout, a rejection,
+  // or a fill-shaped body is not a flat book and does not remove the stop.
+  if (intent.takeProfitUsd != null && intent.takeProfitUsd < intent.entryUsd && (await targetStillAllowed())) {
+    const targetId = clientOrderId(intent.trialId, intent.symbol ?? "", intent.cycleBucket, "tp");
+    let existing: unknown = null;
+    try {
+      existing = await call({ method: "GET", path: `/v2/orders/client_order_id/${targetId}` });
+    } catch {
+      return protectedReport;
+    }
+    if (existing && typeof existing === "object" && (existing as { id?: unknown }).id != null) return protectedReport;
     try {
       await call({
         method: "POST",
@@ -980,11 +1015,11 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
           stopPrice: priceString(intent.takeProfitUsd, intent.tickSize),
           limitPrice: priceString(intent.takeProfitUsd, intent.tickSize),
           kind: "take_profit_order",
-          clientOrderId: clientOrderId(intent.trialId, intent.symbol, intent.cycleBucket, "tp"),
+          clientOrderId: targetId,
         }),
       });
     } catch {
-      // A missed target does not remove a stop that GET already confirmed.
+      // Not an exit. The covering stop from this cycle still stands.
     }
   }
 

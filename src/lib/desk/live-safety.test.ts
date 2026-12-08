@@ -6,7 +6,7 @@ import { assessTrial, TRIAL_MS, UNLOCK_VALUE } from "./live/gate.ts";
 import type { TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { DELTA_INDIA_INR_PER_USD } from "./live/fx.ts";
-import { readMarginedBook, readOrderBook } from "./live/reconcile.ts";
+import { readMarginedBook, readOrderBook, stopCoversPosition } from "./live/reconcile.ts";
 import { KILL_ATTEMPTS, KILL_BOOK_UNREADABLE, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { beginLiveExecution, endLiveExecution, liveExecutionInFlight, withLiveLock } from "./live/lock.ts";
 import { liveLeverage, sizeIsolatedShort } from "./live/size.ts";
@@ -1024,6 +1024,171 @@ test("a stale protected pass is unconfirmed and a fresh one is not", () => {
   assert.equal(beat.positionStatus, "unconfirmed");
   assert.equal(beat.stopConfirmed, false);
   assert.equal(beat.manualIntervention, true);
+});
+
+function freshEntryBook(extra?: (call: LiveCall) => unknown) {
+  const book = scripted((call) => {
+    if (extra) {
+      const custom = extra(call);
+      if (custom !== undefined) return custom;
+    }
+    if (call.path === "/v2/positions/margined") return ok([]);
+    if (call.path.endsWith("/orders/leverage") && call.method === "GET") return ok({ leverage: "2" });
+    if (call.path === "/v2/positions") {
+      return ok({ size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "10", mark_price: "10" });
+    }
+    if (call.body?.side === "sell") return ok({ id: 7, size: Number(call.body.size), unfilled_size: 0 });
+    if (call.body?.stop_order_type === "stop_loss_order") return ok({ id: 8 });
+    if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET") return ok(null);
+    if (call.path === "/v2/orders" && call.method === "GET") {
+      const placed = book.calls.some((item) => item.body?.stop_order_type === "stop_loss_order");
+      return ok(placed ? [pendingStop(4)] : []);
+    }
+    if (call.body?.stop_order_type === "take_profit_order") return ok({ id: 9, state: "open" });
+    return undefined;
+  });
+  return book;
+}
+
+function targetPosts(calls: LiveCall[]) {
+  return calls.filter((call) => call.method === "POST" && call.body?.stop_order_type === "take_profit_order");
+}
+
+test("a take-profit is reduce-only and a later cycle does not send another", async () => {
+  const first = freshEntryBook();
+  const opened = await runLiveSession(
+    first.exchange,
+    intent({ killLatched: async () => false, holdLease: async () => true }),
+  );
+  assert.equal(opened.status, "protected");
+  assert.equal(opened.positionSize, -4);
+  const targets = targetPosts(first.calls);
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0]?.body?.reduce_only, "true");
+  assert.equal(targets[0]?.body?.side, "buy");
+  assert.equal(targets[0]?.body?.size, 4);
+  assert.notEqual(targets[0]?.body?.order_type, "market_order");
+
+  const again = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
+    return undefined;
+  });
+  const second = await runLiveSession(
+    again.exchange,
+    intent({ killLatched: async () => false, holdLease: async () => true }),
+  );
+  assert.equal(second.status, "protected");
+  assert.equal(second.positionSize, -4);
+  assert.equal(again.calls.some((call) => call.method === "POST"), false);
+});
+
+test("a lost lease blocks the take-profit and leaves the protected short in place", async () => {
+  const refused = freshEntryBook();
+  const held = await runLiveSession(refused.exchange, intent({ killLatched: async () => false, holdLease: async () => false }));
+  assert.equal(held.status, "protected");
+  assert.equal(held.positionSize, -4);
+  assert.equal(held.position?.size, -4);
+  assert.equal(targetPosts(refused.calls).length, 0);
+  assert.equal(refused.calls.some((call) => call.body?.stop_order_type === "stop_loss_order"), true);
+
+  const thrown = freshEntryBook();
+  const still = await runLiveSession(
+    thrown.exchange,
+    intent({
+      killLatched: async () => false,
+      holdLease: async () => {
+        throw new Error("lease renew failed");
+      },
+    }),
+  );
+  assert.equal(still.status, "protected");
+  assert.equal(still.positionSize, -4);
+  assert.equal(targetPosts(thrown.calls).length, 0);
+});
+
+test("a kill that latches after the stop blocks the take-profit", async () => {
+  let reads = 0;
+  const book = freshEntryBook();
+  const report = await runLiveSession(
+    book.exchange,
+    intent({
+      holdLease: async () => true,
+      killLatched: async () => {
+        reads += 1;
+        return reads > 1;
+      },
+    }),
+  );
+  assert.equal(reads, 2);
+  assert.equal(report.status, "protected");
+  assert.equal(report.positionSize, -4);
+  assert.notEqual(report.status, "flattened");
+  assert.equal(targetPosts(book.calls).length, 0);
+  assert.equal(book.calls.some((call) => call.body?.stop_order_type === "stop_loss_order"), true);
+});
+
+test("a failed or fill-shaped take-profit is not treated as an exit", async () => {
+  const rejected = freshEntryBook((call) => {
+    if (call.body?.stop_order_type === "take_profit_order") throw new Error("target rejected");
+    return undefined;
+  });
+  const open = await runLiveSession(
+    rejected.exchange,
+    intent({ killLatched: async () => false, holdLease: async () => true }),
+  );
+  assert.equal(open.status, "protected");
+  assert.equal(open.positionSize, -4);
+  assert.equal(open.position?.size, -4);
+  assert.notEqual(open.status, "flattened");
+  assert.equal(targetPosts(rejected.calls).length, 1);
+  assert.equal(targetPosts(rejected.calls)[0]?.body?.reduce_only, "true");
+
+  const filledBody = freshEntryBook((call) => {
+    if (call.body?.stop_order_type === "take_profit_order") {
+      return ok({ id: 9, size: 4, unfilled_size: 0, state: "filled" });
+    }
+    return undefined;
+  });
+  const stillShort = await runLiveSession(
+    filledBody.exchange,
+    intent({ killLatched: async () => false, holdLease: async () => true }),
+  );
+  assert.equal(stillShort.status, "protected");
+  assert.equal(stillShort.positionSize, -4);
+  assert.equal(stillShort.positionConfirmed, true);
+  assert.notEqual(stillShort.positionSize, 0);
+
+  const duplicateId = freshEntryBook((call) => {
+    if (call.path.startsWith("/v2/orders/client_order_id/") && call.method === "GET" && call.path.includes("slt")) {
+      return ok({ id: 44 });
+    }
+    return undefined;
+  });
+  const skipped = await runLiveSession(
+    duplicateId.exchange,
+    intent({ killLatched: async () => false, holdLease: async () => true }),
+  );
+  assert.equal(skipped.status, "protected");
+  assert.equal(skipped.positionSize, -4);
+  assert.equal(targetPosts(duplicateId.calls).length, 0);
+
+  assert.equal(
+    stopCoversPosition(
+      {
+        id: 9,
+        clientOrderId: "target",
+        productId: 27,
+        stopOrderType: "take_profit_order",
+        reduceOnly: true,
+        side: "buy",
+        size: 4,
+        state: "open",
+      },
+      { productId: 27, size: -4 },
+    ),
+    false,
+  );
 });
 
 

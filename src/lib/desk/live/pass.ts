@@ -7,7 +7,7 @@ import { auditLive, loadLastAudit, loadTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { entryAllowed } from "./safety.ts";
 import { runLiveSession, type LiveExchange, type LiveIntent, type LiveReport } from "./session.ts";
-import { gateLivePost } from "./authority.ts";
+import { currentLeaseEpoch, gateLivePost, renewAdminLease } from "./authority.ts";
 import { bindConfirmedShort, markConfirmedFlat, stopIntentBinds } from "./token.ts";
 import { managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./token-store.ts";
 
@@ -122,6 +122,7 @@ export async function maybeRunLive(
       const row = await loadTrial();
       return row == null || row.killedAt != null || row.releasedAt != null;
     },
+    holdLease: async () => currentLeaseEpoch() != null && (await renewAdminLease()),
     authorizePost: (post) => gateLivePost(post),
   };
   const dir = stateDirFromEnv();
