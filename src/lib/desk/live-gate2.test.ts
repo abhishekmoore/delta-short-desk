@@ -367,7 +367,7 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     armedTotalInr: 250_000,
     heldSymbol: "BTCUSD",
     heldStopUsd: 11,
-    tickSize: null,
+    tickSize: 0.00000001,
     symbol: "BTCUSD",
     productId: 27,
     settlingAsset: "USD",
