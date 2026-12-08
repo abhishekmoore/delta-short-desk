@@ -1,5 +1,5 @@
 import { createDeltaExchange } from "./http.ts";
-import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
+import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { accountReadyForNewEntry, readMarginedBook, readOrderBook } from "./reconcile.ts";
 import { ORDER_LIST_QUERY, type LiveCall, type LiveExchange } from "./session.ts";
@@ -27,6 +27,8 @@ export type ProbeReport = {
   suitable: boolean;
   reason: string;
   marginMode: string | null;
+  marginModeSource: string | null;
+  identityVerified: boolean;
   positionCount: number;
   orderCount: number;
   walletAvailableInr: number | null;
@@ -80,6 +82,8 @@ function emptyProbe(reason: string): ProbeReport {
     suitable: false,
     reason,
     marginMode: null,
+    marginModeSource: null,
+    identityVerified: false,
     positionCount: 0,
     orderCount: 0,
     walletAvailableInr: null,
@@ -120,6 +124,8 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
   else if (wallet && "error" in wallet) walletError = wallet.error;
   const walletRow = wallet && !("error" in wallet) ? wallet : null;
   let marginMode: string | null = null;
+  let marginModeSource: string | null = null;
+  let identityVerified = false;
   let marginError: string | null = null;
   let marginAccounts: MarginAccountDiagnostic[] = [];
   if (walletRow) {
@@ -136,9 +142,18 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
           matchesWalletUserId: Number.isFinite(idValue) && idValue === walletRow.userId,
         };
       });
-      const resolvedMode = marginModeFromSubaccounts(marginList.rows, walletRow.userId);
-      if ("marginMode" in resolvedMode) marginMode = resolvedMode.marginMode;
-      else marginError = resolvedMode.error;
+      const preferences = await raw({ method: "GET", path: ACCOUNT_PREFERENCES_PATH });
+      const resolvedMode = marginModeFromSubaccounts(
+        marginList.rows,
+        walletRow.userId,
+        preferences,
+        process.env.DELTA_MARGIN_MODE_MANUAL_CONFIRMATION,
+      );
+      identityVerified = resolvedMode.error == null;
+      if ("marginMode" in resolvedMode) {
+        marginMode = resolvedMode.marginMode;
+        marginModeSource = resolvedMode.source;
+      } else marginError = resolvedMode.error;
     }
   } else {
     marginError = walletError;
@@ -177,6 +192,8 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
     suitable: bookError == null && walletError == null && ready.ok,
     reason: bookError ?? walletError ?? marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
     marginMode,
+    marginModeSource,
+    identityVerified,
     positionCount: positionRows.length,
     orderCount: orderRows.length,
     walletAvailableInr: walletRow ? walletRow.available : null,
