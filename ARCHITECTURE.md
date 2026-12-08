@@ -2,7 +2,7 @@
 
 This document describes the code in this repository. It is not a proposal.
 
-Paper trading only. `resolveConfig` in `src/lib/desk/types.ts` sets `liveTradingEnabled` to `false` on every call. There is no order client.
+Paper is the default execution mode. A separate, explicitly armed live-trial subsystem exists under `src/lib/desk/live/`; it uses authenticated Delta India REST calls, exchange reconciliation, protective stop verification, and a one-hour trial gate. `resolveConfig.liveTradingEnabled` remains hard-locked false for the paper risk engine; it is not the live-trial authorization switch.
 
 ## 1. Overall system
 
@@ -197,9 +197,7 @@ Ticker timestamps may be microseconds, milliseconds, or seconds (`tickerTimeMs`)
 
 `equityOf` is cash plus locked margin plus unrealised P&L on open and unverified shorts.
 
-The UI labels an open row `paper` and an unverified row `unverified`. `exchangeConfirmed` is `false` on every position. `source` is `paper`.
-
-Delta demo trading is not wired. Public market data is live. Fills are simulated.
+The paper book labels an open row `paper` and an unverified row `unverified`; its `exchangeConfirmed` is always false and its `source` is `paper`. The separate live-trial book is sourced from Delta exchange positions and is displayed independently by the live panel.
 
 ## 17. Health
 
@@ -226,7 +224,7 @@ The page shows sentiment, the weakness list, the top three, all seven agent stat
 - Node timeouts throw from `withTimeout`. Management is saved before discovery is awaited. If something throws after that save, the catch returns the managed book rather than the pre-pass book, and the final save keeps the stop.
 - Stale or missing quotes do not trigger stops.
 - Halt blocks new shorts only. Clearing the paper halt clears the flag and runs a full cycle. It does not restore equity.
-- No API key is required for the public market-data calls. Do not commit `.env`.
+- No API key is required for public market-data calls. Live account and order calls use `src/lib/desk/live/http.ts` and require server-side `DELTA_API_KEY` / `DELTA_API_SECRET`. Never commit `.env` or expose credentials to the browser.
 
 ## 20. Deployment
 
@@ -234,9 +232,13 @@ The page shows sentiment, the weakness list, the top three, all seven agent stat
 
 A Vercel serverless isolate will not keep the interval or an on-disk PGLite directory. The UI can be deployed. Unattended paper trading needs a long-running Node process and `DATABASE_URL` whenever the local disk is ephemeral. Do not run two workers.
 
+## Live execution subsystem
+
+The live path is separate from paper orchestration and is gated by `DESK_LIVE_UNLOCK`, a database-backed one-hour trial, a worker lease epoch, and the locked management-token directory. `src/lib/desk/live/session.ts` reconciles positions and open orders before any mutation. It sizes isolated shorts from 5% of available INR margin, then constrains quantity by the per-trade planned-loss cap, trial loss budget, exchange leverage cap, fees, funding, and reserve. The default configured leverage is 3x and the hard maximum is 5x; the exchange's own initial-margin cap can lower it. Protective orders must be exchange-confirmed for the filled size. Timeouts are reconciled before any retry. KILL LIVE blocks entries and uses reduce-only limit exits; RETURN TO PAPER requires confirmed flat positions and an empty order book. See `deploy/OPERATIONS.md` for operator procedures and limitations.
+
 ## Known limits
 
-- Fills are paper. Delta demo order endpoints are not implemented and are not authorised.
+- Paper fills remain simulated; the separate live-trial path uses Delta India production endpoints only when its gates are satisfied.
 - Slippage is a flat basis-point assumption on top of bid/ask fills.
 - Portfolio risk is the sum of planned losses. Correlation is not estimated.
 - The worker lease covers one active process, not a multi-node cluster.

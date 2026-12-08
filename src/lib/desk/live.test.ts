@@ -211,7 +211,8 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in invalidTotal && invalidTotal.error.includes("balance is missing or invalid"), true);
   const nullTotal = selectInrFuturesWallet([{ ...walletRow, balance: null }]);
   assert.equal("error" in nullTotal && nullTotal.error.includes("balance is missing or invalid"), true);
-  assert.equal(liveLeverage({ configuredCap: 50, exchangeCap: 100 }), 2);
+  assert.equal(liveLeverage({ configuredCap: 50, exchangeCap: 100 }), 5);
+  assert.equal(liveLeverage({ configuredCap: 3, exchangeCap: 100 }), 3);
   assert.equal(marginBudget(10_000), 500);
 
   const cases = [

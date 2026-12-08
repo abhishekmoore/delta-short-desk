@@ -64,7 +64,7 @@ export async function maybeRunLive(
   }
   const marketOk = marketError == null;
   const bySymbol = new Map(tickers.map((row) => [String(row.symbol ?? "").toUpperCase(), row]));
-  const cap = num(process.env.LIVE_MAX_LEVERAGE) || 2;
+  const cap = num(process.env.LIVE_MAX_LEVERAGE) || 3;
   const specs = marketOk ? indexSpecs(products, cap) : new Map();
   const proposal = input.view.proposal;
   const last = await loadAudit("live-pass").catch(() => null);
