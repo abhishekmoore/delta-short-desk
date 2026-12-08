@@ -5,7 +5,7 @@ import { createDeskWorker } from "./worker.ts";
 import { assessTrial, TRIAL_MS, UNLOCK_VALUE } from "./live/gate.ts";
 import { DELTA_INDIA_INR_PER_USD, usdFromInr } from "./live/fx.ts";
 import { createDeltaExchange } from "./live/http.ts";
-import { clientOrderId, entryOrder, protectionOrder } from "./live/orders.ts";
+import { clientOrderId, entryOrder, protectionOrder, stableStopClientId } from "./live/orders.ts";
 import { probeAccount } from "./live/probe.ts";
 import { liveProductAllowed } from "./live/product.ts";
 import { reconcile, stopCoversPosition } from "./live/reconcile.ts";
@@ -33,16 +33,19 @@ const shortRow = {
   realized_funding: "0",
 };
 
-function pendingStop(size: number) {
+function pendingStop(size: number, patch: Record<string, unknown> = {}) {
   return {
     id: 1,
     product_id: 27,
-    client_order_id: "stop",
+    client_order_id: stableStopClientId("current", 27, 1),
     stop_order_type: "stop_loss_order",
+    stop_price: "11",
+    stop_trigger_method: "mark_price",
     reduce_only: "true",
     side: "buy",
     size,
     state: "pending",
+    ...patch,
   };
 }
 
@@ -81,6 +84,7 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     maxQty: null,
     riskApproved: true,
     riskApprovedQty: 10_000,
+    shortGeneration: 1,
     ...patch,
   };
 }
@@ -282,15 +286,18 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
     stopCoversPosition(
       {
         id: 1,
-        clientOrderId: "s",
+        clientOrderId: "expected-stop",
         productId: 27,
         stopOrderType: "stop_loss_order",
+        stopPrice: 11,
+        stopTriggerMethod: "mark_price",
         reduceOnly: true,
         side: "buy",
         size: 4,
         state: "pending",
       },
       { productId: 27, size: -4 },
+      { clientOrderId: "expected-stop", stopPrice: 11 },
     ),
     true,
   );
@@ -298,15 +305,18 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
     stopCoversPosition(
       {
         id: 1,
-        clientOrderId: "s",
+        clientOrderId: "expected-stop",
         productId: 27,
         stopOrderType: "stop_loss_order",
+        stopPrice: 11,
+        stopTriggerMethod: "mark_price",
         reduceOnly: true,
         side: "buy",
         size: 4,
         state: "",
       },
       { productId: 27, size: -4 },
+      { clientOrderId: "expected-stop", stopPrice: 11 },
     ),
     false,
   );
