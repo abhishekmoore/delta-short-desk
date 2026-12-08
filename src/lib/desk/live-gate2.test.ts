@@ -1023,6 +1023,22 @@ test("two simultaneous arm requests cannot both create a trial", async () => {
   });
 });
 
+test("arm is refused when the wallet total needed for the trial loss limit is missing", async () => {
+  await withAdminEnv(async () => {
+    const store = memoryTrial(null);
+    const io = {
+      loadTrial: store.loadTrial,
+      saveTrial: store.saveTrial,
+      auditLive: async () => undefined,
+      panel: quietPanel,
+      probeAccount: async () => ({ ...goodProbe(), walletTotalInr: null }),
+    };
+    await assert.rejects(() => armLiveTrial(ARM_PHRASE, NOW, io), /Trial loss limit cannot be enforced/);
+    assert.equal(store.saves.length, 0);
+    assert.equal(store.read(), null);
+  });
+});
+
 test("an armed trial is not overwritten by another arm", async () => {
   await withAdminEnv(async () => {
     const initial = trialRow({ armedAt: NOW - 60_000, expiresAt: NOW + 60_000, armedAvailableInr: 80 });

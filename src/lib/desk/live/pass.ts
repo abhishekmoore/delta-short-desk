@@ -118,6 +118,7 @@ export async function maybeRunLive(
     maxQty: spec?.positionSizeLimit ?? proposal?.positionSizeLimit ?? null,
     riskApproved: allowEntry,
     riskApprovedQty: risk?.approvedQty ?? 0,
+    trialExpired: input.now >= input.trial.expiresAt,
     killLatched: async () => {
       const row = await loadTrial();
       return row == null || row.killedAt != null || row.releasedAt != null;

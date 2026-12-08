@@ -15,11 +15,15 @@ import {
 import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { DAILY_LOSS_FRACTION, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
+import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
 import { selectInrFuturesWallet, type FuturesWallet } from "./wallet.ts";
 
 export const ORDER_LIST_QUERY = "states=open,pending&page_size=100";
 export const KILL_ATTEMPTS = 3;
 export const KILL_BOOK_UNREADABLE = "KILL LATCHED — CLOSE NOT SENT — ORDER BOOK UNREADABLE";
+export const TRIAL_LOSS_BOOK_UNREADABLE = "TRIAL LOSS LIMIT — CLOSE NOT SENT — ORDER BOOK UNREADABLE";
+export const TRIAL_LOSS_BOOK_TRUNCATED = "TRIAL LOSS LIMIT — CLOSE NOT SENT — ORDER BOOK TRUNCATED";
+export const TRIAL_LOSS_CONFIRMED_FLAT = "Trial loss limit was reached. GET /v2/positions confirmed size 0.";
 
 export type LiveCall = {
   method: "GET" | "POST" | "PUT";
@@ -66,6 +70,8 @@ export type LiveIntent = {
   maxQty: number | null;
   riskApproved: boolean;
   riskApprovedQty: number;
+  /** Set by the live pass when the one-hour trial clock has passed. Management continues. */
+  trialExpired?: boolean;
   /** Re-read immediately before an entry POST. True means kill or release won. */
   killLatched?: () => Promise<boolean>;
   /**
@@ -225,11 +231,18 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   let sawPositions = false;
   const report = (patch: Partial<LiveReport> & { status: string; error?: string | null }): LiveReport => {
     const position = patch.position ?? null;
+    const baseAlert = "alert" in patch ? (patch.alert ?? null) : bookAlert;
+    const alert =
+      intent.trialExpired && !(baseAlert ?? "").includes("TRIAL EXPIRED")
+        ? baseAlert
+          ? `${baseAlert} ${TRIAL_EXPIRED_ALERT}`
+          : TRIAL_EXPIRED_ALERT
+        : baseAlert;
     return {
       ordersSent: sent.filter((item) => item.method !== "GET"),
       status: patch.status,
       error: patch.error ?? null,
-      alert: "alert" in patch ? (patch.alert ?? null) : bookAlert,
+      alert,
       walletAvailableInr: patch.walletAvailableInr ?? null,
       marginInr: patch.marginInr ?? null,
       notionalInr: patch.notionalInr ?? null,
@@ -336,6 +349,20 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
         positionSize: open ? open.size : null,
         positionSymbol: open?.symbol ?? null,
         positionConfirmed: Boolean(open),
+      });
+    }
+    if (loss.measured && loss.breached && open) {
+      const phrase = orderBook != null && orderBook.ok && orderBook.truncated ? TRIAL_LOSS_BOOK_TRUNCATED : TRIAL_LOSS_BOOK_UNREADABLE;
+      return report({
+        status: "unprotected",
+        error: phrase,
+        alert: phrase,
+        walletAvailableInr: availableInr,
+        marginMode,
+        position: open,
+        positionSize: open.size,
+        positionSymbol: open.symbol,
+        positionConfirmed: true,
       });
     }
     if (orderBook == null || !orderBook.ok) {
@@ -656,6 +683,13 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     );
   }
 
+  if (loss.measured && loss.breached) {
+    const open = positions.filter((position) => position.size !== 0);
+    if (open.length > 0) {
+      return flattenOpen(open, TRIAL_LOSS_CONFIRMED_FLAT);
+    }
+  }
+
   if (state.action === "needs-stop") {
     const restore = stopHint(state.position);
     if (!restore || (intent.onMissingStop === "manual" && !stopHint(state.position))) {
@@ -750,6 +784,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   const leverage = liveLeverage({ configuredCap: intent.configuredLeverageCap, exchangeCap: intent.exchangeLeverageCap });
   const sized = sizeIsolatedShort({
     availableInr: availableInr,
+    armedAvailableInr: intent.armedAvailableInr,
     leverage,
     entryUsd: intent.entryUsd,
     stopUsd: intent.stopUsd,

@@ -182,6 +182,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   for (const row of cases) {
     const sized = sizeIsolatedShort({
       availableInr: row.available,
+      armedAvailableInr: row.available,
       leverage: 2,
       entryUsd: 10,
       stopUsd: 11,
@@ -204,6 +205,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   }
   const btc = sizeIsolatedShort({
     availableInr: 10_000,
+    armedAvailableInr: 10_000,
     leverage: 2,
     entryUsd: 100_000,
     stopUsd: 102_000,

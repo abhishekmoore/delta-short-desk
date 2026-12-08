@@ -10,6 +10,7 @@ import { liveExecutionInFlight, withLiveLock } from "./lock.ts";
 import { loadRuntime } from "../store.ts";
 import type { Sql } from "@/lib/db";
 import { resolveConfig } from "../types.ts";
+import { liveRiskSnapshot } from "./size.ts";
 import { peekDeskMonitor, renewAdminLease, setDeskMonitor, currentLeaseEpoch } from "./authority.ts";
 import { runOutageManagement } from "./outage.ts";
 import { applyTrial, type ManagementToken } from "./token.ts";
@@ -261,6 +262,8 @@ async function armLiveTrialLocked(now: number, apiKey: string, apiSecret: string
   if (!probe.suitable || probe.walletAvailableInr == null) {
     throw new Error(`${probe.reason} Nothing was sent.`);
   }
+  const risk = liveRiskSnapshot({ availableInr: probe.walletAvailableInr, totalInr: probe.walletTotalInr });
+  if ("error" in risk) throw new Error(risk.error);
   await assertAdminLease(renew);
   const current = await load();
   if (!sameTrial(snapshot, current)) {
@@ -293,6 +296,8 @@ async function armLiveTrialAtomic(now: number, apiKey: string, apiSecret: string
   if (!probe.suitable || probe.walletAvailableInr == null) {
     throw new Error(`${probe.reason} Nothing was sent.`);
   }
+  const risk = liveRiskSnapshot({ availableInr: probe.walletAvailableInr, totalInr: probe.walletTotalInr });
+  if ("error" in risk) throw new Error(risk.error);
   const lease = requireAdminLease();
   const trial: TrialRow = {
     id: "current",
