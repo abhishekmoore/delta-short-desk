@@ -320,6 +320,18 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
     ),
     false,
   );
+  const expectedPosition = { productId: 27, size: -4 };
+  const expectedStop = { clientOrderId: "expected-stop", stopPrice: 11 };
+  const staleStop = {
+    id: 2, clientOrderId: "old-generation", productId: 27,
+    stopOrderType: "stop_loss_order", stopPrice: 11, stopTriggerMethod: "mark_price",
+    reduceOnly: true, side: "buy", size: 4, state: "pending",
+  };
+  const wrongPriceStop = { ...staleStop, clientOrderId: "expected-stop", stopPrice: 10.5 };
+  const currentStop = { ...staleStop, clientOrderId: "expected-stop" };
+  assert.equal(stopCoversPosition(staleStop, expectedPosition, expectedStop), false);
+  assert.equal(stopCoversPosition(wrongPriceStop, expectedPosition, expectedStop), false);
+  assert.equal(stopCoversPosition(currentStop, expectedPosition, expectedStop), true);
 });
 
 test("a rejected proposal and a non-isolated account never reach the order endpoint", async () => {
@@ -516,6 +528,7 @@ test("startup reconciliation refuses a new entry while a short is already open",
     ],
     orders: [],
     entryClientId: "abc",
+    expectedStop: null,
   });
   assert.equal(naked.action, "needs-stop");
   assert.equal(
