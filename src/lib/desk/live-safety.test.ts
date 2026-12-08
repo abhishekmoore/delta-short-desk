@@ -1421,7 +1421,8 @@ test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async
 
   const held = scripted((call) => {
     if (call.path === "/v2/wallet/balances") return ok([walletAt("99501")]);
-    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    // Isolate the realised-wallet 499 INR boundary: no floating loss in this fixture.
+    if (call.path === "/v2/positions/margined") return ok([{ ...shortRow, mark_price: "100" }]);
     if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
     return undefined;
   });
