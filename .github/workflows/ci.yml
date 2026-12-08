@@ -32,6 +32,11 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Install PostgreSQL for multi-connection safety tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
+
       - name: Install dependencies
         run: npm ci
 
