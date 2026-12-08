@@ -18,9 +18,11 @@ DELTA_API_KEY=
 DELTA_API_SECRET=
 LIVE_MAX_LEVERAGE=2
 DELTA_API_BASE=https://api.india.delta.exchange
+# Set to isolated only after manually confirming Isolated in Delta India UI
+DELTA_MARGIN_MODE_MANUAL_CONFIRMATION=isolated
 ```
 
-`LIVE_TRADING_ENABLED=true` does not enable orders. The dashboard phrase `ARM LIVE TRIAL` only reads the account. It stores the INR available balance and the INR wallet total, and it refuses to arm unless `GET /v2/sub_accounts` shows this wallet user as `isolated` and the book is flat. It does not place an order and it does not call `PUT /v2/users/margin_mode`. Process start never arms a trial. The next worker cycle is the first moment an order can be sent, and only if the risk engine approved a short.
+`LIVE_TRADING_ENABLED=true` does not enable orders. The dashboard phrase `ARM LIVE TRIAL` only reads the account. It stores the INR available balance and the INR wallet total. The account identity must match between `GET /v2/wallet/balances` and `GET /v2/users/trading_preferences`. Delta documents `GET /v2/sub_accounts` as listing sub-accounts of the parent; an empty list is valid for a main account with no sub-accounts. For a matching sub-account row, its API `margin_mode` is used. For a main account with an empty list, Delta does not document a read-only endpoint returning its own margin mode, so the operator must set `DELTA_MARGIN_MODE_MANUAL_CONFIRMATION=isolated` only after checking Isolated in the Delta India UI. This is a manual attestation, not an API verification; re-check and update it whenever margin mode is changed. The book must also be flat. It does not place an order and it does not call `PUT /v2/users/margin_mode`. Process start never arms a trial. The next worker cycle is the first moment an order can be sent, and only if the risk engine approved a short.
 
 Position management does not wait for a new signal, and it does not wait for the wallet or margin endpoints. If public tickers, product specs, or the signal pipeline fail, the worker still reads exchange positions and stops. If the wallet or margin read fails, an already-open position is still reconciled; those reads are required only before a new entry. A position payload that is not a confirmed list is not treated as flat. A new entry is blocked until market data is back. A database outage disables new entries and paper fills. It does not abandon a short that this process has already confirmed. Startup does not clear an open position.
 
@@ -42,11 +44,11 @@ VPS: run the systemd unit only. It starts `node .output/server/index.mjs` from `
 
 `desk_runtime` holds a lease. A second process skips the cycle. The dashboard button **Run one cycle** uses the same server process. It is not a second bot.
 
-The desk button **Check account** sends authenticated GETs only: wallet, `GET /v2/sub_accounts`, margined positions, open and pending orders, one live perpetual's product metadata, and that product's leverage. It does not call `GET /v2/profile`. It does not place or cancel orders and it does not change margin mode or leverage.
+The desk button **Check account** sends authenticated GETs only: wallet, `GET /v2/sub_accounts`, margined positions, open and pending orders, one live perpetual's product metadata, and that product's leverage. It also reads `GET /v2/users/trading_preferences` to cross-check the authenticated user ID. It does not call `GET /v2/profile`. It does not place or cancel orders and it does not change margin mode or leverage.
 
 ## Margin mode
 
-`PUT /v2/users/margin_mode` changes the whole account (`isolated`, `portfolio`, or `cross`). This desk never calls it. `GET /v2/profile` is rejected for API keys after 19 August 2026 and is not called. Arming is refused unless `GET /v2/sub_accounts` contains exactly one row for this wallet's `user_id` and that row's `margin_mode` is `isolated`, and there is no open position and no resting order. Set Isolated in the Delta India UI first. A missing row is not treated as isolated.
+`PUT /v2/users/margin_mode` changes the whole account (`isolated`, `portfolio`, or `cross`). This desk never calls it. `GET /v2/profile` is rejected for API keys after 19 August 2026 and is not called. Arming requires the wallet user ID to match `GET /v2/users/trading_preferences`. A matching sub-account row must report `isolated`; for a main account with an empty sub-account list, the explicit manual attestation above is required. Empty sub-account lists are not themselves errors and are never interpreted as proof of isolated mode. There must be no open position and no resting order.
 
 ## INR and loss
 
