@@ -43,6 +43,7 @@ export type LiveIntent = {
   trialId: string;
   entriesAllowed: boolean;
   kill: boolean;
+  armedAt: number;
   armedAvailableInr: number;
   armedTotalInr: number | null;
   heldSymbol: string | null;
@@ -225,6 +226,10 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     sent.push(input);
     return unwrap(await exchange.call(input));
   };
+  const callRaw = async (input: LiveCall): Promise<unknown> => {
+    sent.push(input);
+    return exchange.call(input);
+  };
   let bookAlert: string | null = null;
   let bookOpenPnl: number | null = null;
   let walletLossInr: number | null = null;
@@ -323,16 +328,50 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     marginError = walletError;
   }
   const availableInr = wallet?.available ?? null;
+  let cashflowError: string | null = null;
+  try {
+    const raw = await callRaw({
+      method: "GET",
+      path: "/v2/wallet/transactions",
+      query: `start_time=${Math.floor(intent.armedAt * 1000)}&end_time=${Math.floor(intent.now * 1000)}&page_size=100`,
+    });
+    const envelope = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
+    const rows = envelope && "result" in envelope ? envelope.result : null;
+    const meta = envelope?.meta && typeof envelope.meta === "object" ? envelope.meta as Record<string, unknown> : null;
+    if (!Array.isArray(rows) || !meta || (meta.after != null && meta.after !== "")) {
+      cashflowError = "Wallet transaction history is unreadable or paginated. Trial loss cannot be measured.";
+    } else {
+      const allowed = new Set([
+        "commission", "funding", "settlement", "liquidation_fee",
+        "commission_rebate", "trading_credits_paid",
+        "trading_fee_credits_paid_liquidation_fee", "fill_appropriation",
+      ]);
+      for (const row of rows) {
+        if (!row || typeof row !== "object" || Array.isArray(row)) {
+          cashflowError = "Wallet transaction history contains an unreadable row. Trial loss cannot be measured.";
+          break;
+        }
+        const kind = (row as Record<string, unknown>).transaction_type;
+        if (typeof kind !== "string" || !allowed.has(kind)) {
+          cashflowError = `External or unknown wallet cashflow (${String(kind ?? "missing type")}) occurred during the trial. Trial loss cannot be measured.`;
+          break;
+        }
+      }
+    }
+  } catch {
+    cashflowError = "Wallet transaction history could not be read. Trial loss cannot be measured.";
+  }
   const marked = openLoss(positions, intent.armedAvailableInr);
   bookOpenPnl = marked.value;
   const loss = measureDailyLoss({
     armedAvailableInr: intent.armedAvailableInr,
     armedTotalInr: intent.armedTotalInr,
-    currentTotalInr: wallet?.total ?? null,
+    currentTotalInr: cashflowError == null ? wallet?.total ?? null : null,
     openPnlInr: marked.value,
   });
   walletLossInr = loss.measured ? loss.lossInr : null;
-  if (marked.alert) bookAlert = marked.alert;
+  if (cashflowError) bookAlert = cashflowError;
+  else if (marked.alert) bookAlert = marked.alert;
   else if (loss.measured && loss.breached) {
     bookAlert = `DAILY LOSS: INR wallet total is down ${loss.lossInr.toFixed(2)} since arm (limit ${loss.limitInr.toFixed(2)}). No new entry.`;
   }
