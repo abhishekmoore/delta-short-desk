@@ -35,22 +35,35 @@ export function selectInrFuturesWallet(rows: unknown): FuturesWallet | { error: 
   const inr = sameAsset(list, "INR");
   const usd = sameAsset(list, "USD");
   if (inr.length > 1) return { error: "More than one INR wallet row. Refusing to guess." };
-  if (inr.length === 1) return fromRow(inr[0], "INR");
-  if (usd.length > 1) return { error: "More than one USD wallet row and no INR row. Refusing to guess." };
+  if (usd.length > 1) return { error: "More than one USD wallet row. Refusing to guess." };
+
+  // Delta India may expose an INR-denominated display row with zero available
+  // while the actual futures collateral is represented by its USD row. Prefer
+  // a usable INR row, but fall back to the single USD row when INR is unusable.
+  if (inr.length === 1) {
+    const inrWallet = fromRow(inr[0], "INR");
+    if (!("error" in inrWallet)) return inrWallet;
+    if (usd.length !== 1) return inrWallet;
+  }
   if (usd.length === 1) return fromRow(usd[0], "USD");
+  if (inr.length === 1) return fromRow(inr[0], "INR");
   return { error: "No INR wallet row and no USD display row. USDT and spot balances are not used." };
 }
 
 function fromRow(row: Row, asset: "INR" | "USD"): FuturesWallet | { error: string } {
   const native = Number(row.available_balance);
-  const nativeTotal = Number(row.balance);
+  const totalMissing = row.balance == null || (typeof row.balance === "string" && row.balance.trim() === "");
+  const nativeTotal = totalMissing ? Number.NaN : Number(row.balance);
   const userId = Number(row.user_id);
   if (!Number.isFinite(native) || !(native > 0)) {
     return { error: `${asset} available_balance is missing or zero.` };
   }
+  if (!Number.isFinite(nativeTotal) || nativeTotal < 0) {
+    return { error: `${asset} balance is missing or invalid. Trial loss cannot be measured.` };
+  }
   if (!Number.isFinite(userId)) return { error: `${asset} wallet has no user id.` };
   const scale = asset === "USD" ? DELTA_INDIA_INR_PER_USD : 1;
-  const totalNative = Number.isFinite(nativeTotal) ? nativeTotal : native;
+  const totalNative = nativeTotal;
   return {
     asset,
     available: native * scale,

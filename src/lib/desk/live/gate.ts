@@ -3,6 +3,8 @@ export const KILL_PHRASE = "KILL LIVE";
 export const PAPER_PHRASE = "RETURN TO PAPER";
 export const UNLOCK_VALUE = "I_UNDERSTAND_LIVE_RISK";
 export const TRIAL_MS = 60 * 60 * 1000;
+export const TRIAL_EXPIRED_ALERT =
+  "TRIAL EXPIRED. No new entry was sent. An open position is still managed.";
 
 export type TrialRow = {
   id: string;

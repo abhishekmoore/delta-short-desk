@@ -5,12 +5,12 @@ import { createDeskWorker } from "./worker.ts";
 import { assessTrial, TRIAL_MS, UNLOCK_VALUE } from "./live/gate.ts";
 import { DELTA_INDIA_INR_PER_USD, usdFromInr } from "./live/fx.ts";
 import { createDeltaExchange } from "./live/http.ts";
-import { clientOrderId, entryOrder, protectionOrder } from "./live/orders.ts";
+import { clientOrderId, entryOrder, protectionOrder, stableStopClientId } from "./live/orders.ts";
 import { probeAccount } from "./live/probe.ts";
 import { liveProductAllowed } from "./live/product.ts";
 import { reconcile, stopCoversPosition } from "./live/reconcile.ts";
 import { signaturePreimage, signDelta, redact } from "./live/sign.ts";
-import { liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
+import { TRIAL_LOSS_CAP_INR, liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
 import { marginModeFromSubaccounts } from "./live/margin.ts";
 import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { selectInrFuturesWallet } from "./live/wallet.ts";
@@ -33,16 +33,19 @@ const shortRow = {
   realized_funding: "0",
 };
 
-function pendingStop(size: number) {
+function pendingStop(size: number, patch: Record<string, unknown> = {}) {
   return {
     id: 1,
     product_id: 27,
-    client_order_id: "stop",
+    client_order_id: stableStopClientId("current", 27, 1),
     stop_order_type: "stop_loss_order",
+    stop_price: "11",
+    stop_trigger_method: "mark_price",
     reduce_only: "true",
     side: "buy",
     size,
     state: "pending",
+    ...patch,
   };
 }
 
@@ -54,11 +57,12 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     trialId: "current",
     entriesAllowed: true,
     kill: false,
+    armedAt: 1_700_000_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 250_000,
     heldSymbol: null,
     heldStopUsd: null,
-    tickSize: null,
+    tickSize: 0.00000001,
     symbol: "BTCUSD",
     productId: 27,
     settlingAsset: "USD",
@@ -81,6 +85,7 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     maxQty: null,
     riskApproved: true,
     riskApprovedQty: 10_000,
+    shortGeneration: 1,
     ...patch,
   };
 }
@@ -93,13 +98,25 @@ function scripted(handler: (call: LiveCall) => unknown | undefined) {
       async call(input: LiveCall) {
         calls.push(input);
         const custom = handler(input);
-        if (custom !== undefined) return { success: true, result: custom };
+        if (custom !== undefined) {
+          if (input.path === "/v2/wallet/transactions") {
+          const value = custom as Record<string, unknown>;
+          return value && typeof value === "object" && "success" in value
+            ? custom
+            : { success: true, ...value };
+        }
+          return { success: true, result: custom };
+        }
+        if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
+        if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
+        if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
         if (input.path === "/v2/sub_accounts") {
           return {
             success: true,
             result: [{ id: 42, margin_mode: "isolated", is_sub_account: false, account_name: "Main" }],
           };
         }
+        if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
         return { success: true, result: null };
       },
     },
@@ -171,6 +188,29 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in duplicate && duplicate.error.includes("More than one"), true);
   const empty = selectInrFuturesWallet([{ ...walletRow, available_balance: "0" }]);
   assert.equal("error" in empty && empty.error.includes("zero"), true);
+  const inrZeroUsdFallback = selectInrFuturesWallet([
+    { ...walletRow, available_balance: "0", balance: "0" },
+    { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
+  ]);
+  assert.ok(!("error" in inrZeroUsdFallback));
+  if (!("error" in inrZeroUsdFallback)) {
+    assert.equal(inrZeroUsdFallback.asset, "USD");
+    assert.equal(inrZeroUsdFallback.available, 8337.65);
+    assert.equal(inrZeroUsdFallback.total, 8337.65);
+    assert.equal(inrZeroUsdFallback.userId, 42);
+  }
+  const invalidInrUsdFallback = selectInrFuturesWallet([
+    { ...walletRow, available_balance: "not-a-number", balance: "0" },
+    { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
+  ]);
+  assert.ok(!("error" in invalidInrUsdFallback));
+  if (!("error" in invalidInrUsdFallback)) assert.equal(invalidInrUsdFallback.available, 8337.65);
+  const missingTotal = selectInrFuturesWallet([{ ...walletRow, balance: undefined }]);
+  assert.equal("error" in missingTotal && missingTotal.error.includes("balance is missing or invalid"), true);
+  const invalidTotal = selectInrFuturesWallet([{ ...walletRow, balance: "not-a-number" }]);
+  assert.equal("error" in invalidTotal && invalidTotal.error.includes("balance is missing or invalid"), true);
+  const nullTotal = selectInrFuturesWallet([{ ...walletRow, balance: null }]);
+  assert.equal("error" in nullTotal && nullTotal.error.includes("balance is missing or invalid"), true);
   assert.equal(liveLeverage({ configuredCap: 50, exchangeCap: 100 }), 2);
   assert.equal(marginBudget(10_000), 500);
 
@@ -182,6 +222,8 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   for (const row of cases) {
     const sized = sizeIsolatedShort({
       availableInr: row.available,
+      armedAvailableInr: row.available,
+      remainingTrialInr: 10_000,
       leverage: 2,
       entryUsd: 10,
       stopUsd: 11,
@@ -204,6 +246,8 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   }
   const btc = sizeIsolatedShort({
     availableInr: 10_000,
+    armedAvailableInr: 10_000,
+    remainingTrialInr: 10_000,
     leverage: 2,
     entryUsd: 100_000,
     stopUsd: 102_000,
@@ -215,18 +259,29 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     riskApprovedQty: 10_000,
   });
   assert.equal("error" in btc, true);
-  const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000 });
+  const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000, openPnlInr: 0 });
+  assert.equal(TRIAL_LOSS_CAP_INR, 500);
   assert.equal(dropped.measured, true);
-  if (dropped.measured) assert.equal(dropped.breached, true);
-  const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000 });
+  if (dropped.measured) {
+    assert.equal(dropped.breached, true);
+    assert.equal(dropped.lossInr, 4_000);
+    assert.equal(dropped.limitInr, 500);
+  }
+  const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000, openPnlInr: 0 });
   assert.equal(unchanged.measured, true);
   if (unchanged.measured) assert.equal(unchanged.breached, false);
-  assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000 }).measured, false);
+  assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000, openPnlInr: 0 }).measured, false);
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
-  const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42);
+  const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined);
   assert.equal("marginMode" in mode && mode.marginMode, "isolated");
-  assert.equal("error" in marginModeFromSubaccounts([{ id: 7, margin_mode: "isolated" }], 42), true);
+  assert.equal("error" in marginModeFromSubaccounts([{ id: 7, margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined), true);
+  const mainAccount = marginModeFromSubaccounts([], 42, { success: true, result: { user_id: 42 } }, "isolated");
+  assert.deepEqual(mainAccount, { marginMode: "isolated", source: "manual_main_account_attestation" });
+  const unconfirmedMain = marginModeFromSubaccounts([], 42, { success: true, result: { user_id: 42 } }, undefined);
+  assert.equal("error" in unconfirmedMain, true);
+  const wrongIdentity = marginModeFromSubaccounts([], 42, { success: true, result: { user_id: 7 } }, "isolated");
+  assert.equal("error" in wrongIdentity, true);
 });
 
 test("order payloads match the documented limit, stop, reduce-only, and IOC fields", () => {
@@ -267,15 +322,18 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
     stopCoversPosition(
       {
         id: 1,
-        clientOrderId: "s",
+        clientOrderId: "expected-stop",
         productId: 27,
         stopOrderType: "stop_loss_order",
+        stopPrice: 11,
+        stopTriggerMethod: "mark_price",
         reduceOnly: true,
         side: "buy",
         size: 4,
         state: "pending",
       },
       { productId: 27, size: -4 },
+      { clientOrderId: "expected-stop", stopPrice: 11 },
     ),
     true,
   );
@@ -283,18 +341,114 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
     stopCoversPosition(
       {
         id: 1,
-        clientOrderId: "s",
+        clientOrderId: "expected-stop",
         productId: 27,
         stopOrderType: "stop_loss_order",
+        stopPrice: 11,
+        stopTriggerMethod: "mark_price",
         reduceOnly: true,
         side: "buy",
         size: 4,
         state: "",
       },
       { productId: 27, size: -4 },
+      { clientOrderId: "expected-stop", stopPrice: 11 },
     ),
     false,
   );
+  const expectedPosition = { productId: 27, size: -4 };
+  const expectedStop = { clientOrderId: "expected-stop", stopPrice: 11 };
+  const staleStop = {
+    id: 2, clientOrderId: "old-generation", productId: 27,
+    stopOrderType: "stop_loss_order", stopPrice: 11, stopTriggerMethod: "mark_price",
+    reduceOnly: true, side: "buy", size: 4, state: "pending",
+  };
+  const wrongPriceStop = { ...staleStop, clientOrderId: "expected-stop", stopPrice: 10.5 };
+  const currentStop = { ...staleStop, clientOrderId: "expected-stop" };
+  assert.equal(stopCoversPosition(staleStop, expectedPosition, expectedStop), false);
+  assert.equal(stopCoversPosition(wrongPriceStop, expectedPosition, expectedStop), false);
+  assert.equal(stopCoversPosition(currentStop, expectedPosition, expectedStop), true);
+});
+
+test("open loss still triggers the fixed cap when external cashflows make wallet drawdown unmeasurable", async () => {
+  let exposureReads = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "deposit", amount: "5000" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined") return [{ ...shortRow, mark_price: "102" }];
+    if (call.path === "/v2/orders") return [pendingStop(4)];
+    if (call.path === "/v2/positions") {
+      exposureReads += 1;
+      return exposureReads > 1
+        ? { size: 0, product_id: 27, product_symbol: "BTCUSD" }
+        : { size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100", mark_price: "102" };
+    }
+    if (call.method === "POST") return { id: 91, size: 4, unfilled_size: 0, state: "filled" };
+    return undefined;
+  });
+  const report = await runLiveSession(book.exchange, intent());
+  assert.equal(report.status, "flattened", report.error ?? report.alert ?? "no report details");
+  assert.match(report.error ?? "", /mark loss alone reached the fixed 500 INR trial cap/);
+  assert.equal(book.calls.some((call) => call.body?.reduce_only === "true"), true);
+  assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
+});
+
+test("live management refreshes position size, entry and mark before measuring risk", async () => {
+  const fresh = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return [shortRow];
+    if (call.path === "/v2/positions" && call.query === "product_id=27") return { size: -3, entry_price: "100" };
+    if (call.path === "/v2/tickers/BTCUSD") return { symbol: "BTCUSD", mark_price: "100", timestamp: 1_700_000_000 };
+    if (call.path === "/v2/orders") return [pendingStop(3)];
+    return undefined;
+  });
+  const report = await runLiveSession(fresh.exchange, intent({ requireFreshPositionData: true }));
+  assert.equal(report.status, "protected");
+  assert.equal(report.positionSize, -3);
+  assert.equal(report.position?.entryPrice, 100);
+  assert.equal(report.position?.markPrice, 100);
+  assert.equal(report.openPnlInr, 0);
+  assert.equal(fresh.calls.some((call) => call.path === "/v2/positions" && call.query === "product_id=27"), true);
+  assert.equal(fresh.calls.some((call) => call.path === "/v2/tickers/BTCUSD"), true);
+
+  const stale = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return [shortRow];
+    if (call.path === "/v2/positions" && call.query === "product_id=27") return { size: -4, entry_price: "100" };
+    if (call.path === "/v2/tickers/BTCUSD") return { symbol: "BTCUSD", mark_price: "100", timestamp: 1_699_999_980 };
+    return undefined;
+  });
+  const rejected = await runLiveSession(stale.exchange, intent({ requireFreshPositionData: true }));
+  assert.equal(rejected.status, "unconfirmed");
+  assert.match(rejected.error ?? "", /missing or stale/);
+  assert.equal(stale.calls.some((call) => call.method !== "GET"), false);
+});
+
+test("external wallet cashflows and incomplete transaction history block trial entries", async () => {
+  const external = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "deposit", amount: "1000" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const deposit = await runLiveSession(external.exchange, intent());
+  assert.equal(deposit.status, "blocked");
+  assert.match(deposit.error ?? "", /External or unknown wallet cashflow/);
+  assert.equal(external.calls.some((call) => call.method !== "GET"), false);
+  const txRead = external.calls.find((call) => call.path === "/v2/wallet/transactions");
+  assert.match(txRead?.query ?? "", /start_time=1700000000000000/);
+
+  const paginated = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [], meta: { after: "next-page", before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const incomplete = await runLiveSession(paginated.exchange, intent());
+  assert.equal(incomplete.status, "blocked");
+  assert.match(incomplete.error ?? "", /unreadable or paginated/);
+  assert.equal(paginated.calls.some((call) => call.method !== "GET"), false);
 });
 
 test("a rejected proposal and a non-isolated account never reach the order endpoint", async () => {
@@ -413,6 +567,9 @@ test("a partial fill is protected only for the filled size, and a duplicate clie
       const size = Number(call.body.size);
       return { id: 7, size, unfilled_size: size - 4 };
     }
+    if (call.path === "/v2/positions") {
+      return { size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "10", mark_price: "10" };
+    }
     if (call.body?.stop_order_type === "stop_loss_order") {
       stopSize = Number(call.body.size);
       return { id: 8 };
@@ -488,6 +645,7 @@ test("startup reconciliation refuses a new entry while a short is already open",
     ],
     orders: [],
     entryClientId: "abc",
+    expectedStop: null,
   });
   assert.equal(naked.action, "needs-stop");
   assert.equal(
@@ -521,6 +679,7 @@ test("the read-only probe never places or cancels an order", async () => {
       async call(input) {
         calls.push(input);
         if (input.method !== "GET") throw new Error("probe sent a write");
+        if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
         if (input.path === "/v2/sub_accounts") {
           return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
         }
@@ -538,6 +697,10 @@ test("the read-only probe never places or cancels an order", async () => {
   assert.equal(report.suitable, false);
   assert.equal(report.positionCount, 1);
   assert.equal(report.marginMode, "isolated");
+  assert.equal(report.walletUserId, 42);
+  assert.deepEqual(report.marginAccounts, [
+    { id: 42, isSubAccount: false, marginMode: "isolated", matchesWalletUserId: true },
+  ]);
   assert.equal(report.leverage, "2");
   assert.equal(report.product?.symbol, "BTCUSD");
   assert.equal(report.product?.settlingAsset, "USD");
@@ -550,7 +713,105 @@ test("the read-only probe never places or cancels an order", async () => {
   assert.equal(JSON.stringify(report).includes("secret"), false);
 });
 
-test("an unmeasured wallet total blocks a new entry and an open loss is not taken from the API pnl fields", async () => {
+test("the probe accepts only an explicit empty book and refuses an unreadable one", async () => {
+  const calls: LiveCall[] = [];
+  const probe = async (books: { positions: unknown; orders: unknown }) => {
+    calls.length = 0;
+    return probeAccount(
+      {
+        async call(input) {
+          calls.push(input);
+          if (input.method !== "GET") throw new Error("probe sent a write");
+          if (input.path === "/v2/wallet/balances") return { success: true, result: [walletRow] };
+          if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
+          if (input.path === "/v2/sub_accounts") {
+            return { success: true, result: [{ id: 42, margin_mode: "isolated" }] };
+          }
+          if (input.path === "/v2/positions/margined") return books.positions;
+          if (input.path === "/v2/orders") return books.orders;
+          if (input.path === "/v2/products") return { success: true, result: [] };
+          return { success: true, result: [] };
+        },
+      },
+      null,
+    );
+  };
+  const flat = await probe({ positions: { success: true, result: [] }, orders: [] });
+  assert.equal(flat.suitable, true);
+  assert.equal(flat.positionCount, 0);
+  assert.equal(flat.orderCount, 0);
+  assert.match(flat.reason, /Flat isolated account/);
+  assert.equal(calls.every((call) => call.method === "GET"), true);
+
+  const unread = [
+    { positions: { success: true, result: [{ size: "nope" }] }, orders: [] },
+    { positions: { success: true, result: [shortRow, { product_id: 28, product_symbol: "ETHUSD" }] }, orders: [] },
+    { positions: { success: true }, orders: [] },
+    { positions: { success: false, result: [] }, orders: [] },
+    { positions: { success: true, result: { positions: [] } }, orders: [] },
+    { positions: [], orders: { success: true, result: [{ id: 1, product_id: 27 }] } },
+    { positions: [], orders: { success: true, result: [pendingStop(1), { id: 2 }] } },
+    { positions: [], orders: { success: false, result: [] } },
+    { positions: [], orders: { success: true } },
+    { positions: [], orders: { success: true, result: { orders: [] } } },
+    { positions: [], orders: Array.from({ length: 100 }, () => pendingStop(1)) },
+  ];
+  for (const books of unread) {
+    const report = await probe(books);
+    assert.equal(report.suitable, false);
+    assert.doesNotMatch(report.reason, /Flat isolated account/);
+    assert.match(report.reason, /not treated as (flat|empty)/);
+    assert.equal(calls.every((call) => call.method === "GET"), true);
+    assert.equal(calls.some((call) => /orders|positions|margin|leverage/i.test(call.path) && call.method !== "GET"), false);
+  }
+});
+
+test("a rejected or malformed wallet or margin payload is not a balance", async () => {
+  const calls: LiveCall[] = [];
+  const probe = async (wallet: unknown, margin: unknown) => {
+    calls.length = 0;
+    return probeAccount(
+      {
+        async call(input) {
+          calls.push(input);
+          if (input.method !== "GET") throw new Error("probe sent a write");
+          if (input.path === "/v2/wallet/balances") return wallet;
+          if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
+          if (input.path === "/v2/sub_accounts") return margin;
+          if (input.path === "/v2/positions/margined" || input.path === "/v2/orders") return { success: true, result: [] };
+          if (input.path === "/v2/products") return { success: true, result: [] };
+          return { success: true, result: [] };
+        },
+      },
+      null,
+    );
+  };
+  const isolated = { success: true, result: [{ id: 42, margin_mode: "isolated" }] };
+  const rejectedWallet = await probe({ success: false, result: [walletRow] }, isolated);
+  assert.equal(rejectedWallet.suitable, false);
+  assert.equal(rejectedWallet.walletAvailableInr, null);
+  assert.match(rejectedWallet.reason, /rejected/);
+  const missingWallet = await probe({ success: true }, isolated);
+  assert.equal(missingWallet.suitable, false);
+  assert.equal(missingWallet.walletAvailableInr, null);
+  assert.match(missingWallet.reason, /no result/);
+  const malformedWallet = await probe({ success: true, result: { available_balance: "100000", user_id: 42 } }, isolated);
+  assert.equal(malformedWallet.suitable, false);
+  assert.match(malformedWallet.reason, /not a list/);
+  const rejectedMargin = await probe(
+    { success: true, result: [walletRow] },
+    { success: false, result: [{ id: 42, margin_mode: "isolated" }] },
+  );
+  assert.equal(rejectedMargin.suitable, false);
+  assert.equal(rejectedMargin.marginMode, null);
+  assert.match(rejectedMargin.reason, /rejected/);
+  const malformedMargin = await probe({ success: true, result: [walletRow] }, { success: true, result: { margin_mode: "isolated" } });
+  assert.equal(malformedMargin.suitable, false);
+  assert.equal(malformedMargin.marginMode, null);
+  assert.equal(calls.every((call) => call.method === "GET"), true);
+});
+
+test("trial loss uses computed open mark PnL, not unlabeled API pnl fields, and flattens at the cap", async () => {
   const blind = scripted((call) => {
     if (call.path === "/v2/wallet/balances") return [walletRow];
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
@@ -571,17 +832,24 @@ test("an unmeasured wallet total blocks a new entry and an open loss is not take
   assert.equal(halted.status, "daily-loss");
   assert.equal(rich.calls.some((call) => call.method === "POST"), false);
 
+  let positionReads = 0;
   const marked = scripted((call) => {
     if (call.path === "/v2/wallet/balances") return [walletRow];
     if (call.path === "/v2/positions/margined") {
       return [{ ...shortRow, size: -100, entry_price: "10", mark_price: "11", contract_value: "1", realized_pnl: "-999999" }];
     }
     if (call.path === "/v2/orders") return [pendingStop(100)];
+    if (call.path === "/v2/positions") {
+      positionReads += 1;
+      return { size: positionReads === 1 ? -100 : 0, product_id: 27, product_symbol: "BTCUSD", entry_price: "10", mark_price: "11" };
+    }
+    if (call.method === "POST") return { id: 9, size: 100, unfilled_size: 0, state: "filled" };
     return undefined;
   });
-  const held = await runLiveSession(marked.exchange, intent({ entriesAllowed: false }));
-  assert.equal(held.status, "protected");
-  assert.equal(held.realizedPnlUsd, null);
-  assert.match(held.alert ?? "", /DAILY LOSS/);
-  assert.equal(marked.calls.some((call) => call.method === "POST"), false);
+  const closed = await runLiveSession(marked.exchange, intent({ entriesAllowed: false }));
+  assert.equal(closed.status, "flattened");
+  assert.equal(closed.openPnlInr, -8500);
+  assert.equal(closed.walletLossInr, 8500);
+  assert.equal(closed.realizedPnlUsd, null);
+  assert.equal(marked.calls.some((call) => call.method === "POST" && call.body?.reduce_only === "true"), true);
 });

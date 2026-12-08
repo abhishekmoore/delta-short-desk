@@ -154,8 +154,21 @@ export function DeskDashboard({
         </p>
       ) : null}
 
-      {live?.lastStatus === "unprotected" || live?.alert ? (
+      {live?.manualIntervention ||
+      live?.databaseUnavailable ||
+      live?.observeOnly ||
+      live?.authorityRevoked ||
+      live?.auditUnsaved ||
+      live?.lastStatus === "unprotected" ||
+      live?.lastStatus === "stale" ||
+      live?.lastStatus === "kill-latched" ||
+      live?.alert ? (
         <p className="mt-4 rounded-desk border border-short bg-short px-4 py-3 text-sm text-white">
+          {live?.databaseUnavailable ? "Database unavailable. New entries are disabled. " : ""}
+          {live?.observeOnly ? "Observe only. No management order was sent. " : ""}
+          {live?.authorityRevoked ? "Management authority revoked. " : ""}
+          {live?.auditUnsaved ? "Audit was not saved. " : ""}
+          {live?.manualIntervention ? "Manual intervention required. " : ""}
           {live?.alert ?? "UNPROTECTED: the exchange still shows an open short."}
         </p>
       ) : null}
@@ -173,10 +186,21 @@ export function DeskDashboard({
           <Stat label="Planned loss" value={inr(live?.plannedLossInr)} hint="Stop gap plus fees and funding" />
           <Stat label="Notional" value={inr(live?.notionalInr)} hint={live?.leverage ? `${live.leverage}x cap 2` : "Leverage"} />
           <Stat label="Countdown" value={clock(live?.secondsLeft)} hint={live?.expiresAt ?? "Not armed"} />
-          <Stat label="Entry" value={usdPx(live?.entryUsd)} hint={live?.positionSymbol ? `${live.positionSymbol} ${live.positionSize ?? ""}` : "No live size"} />
-          <Stat label="Stop" value={usdPx(live?.stopUsd)} hint="Must verify or flatten" />
+          <Stat label="Entry" value={usdPx(live?.entryUsd)} hint="Last confirmed pass" />
+          <Stat label="Stop price" value={usdPx(live?.stopUsd)} hint={live?.stopConfirmed ? "Exchange confirmed" : "Not confirmed"} />
           <Stat label="Take profit" value={usdPx(live?.takeProfitUsd)} hint="Reduce-only" />
-          <Stat label="Order" value={live?.lastStatus ?? "idle"} hint={live?.lastError ?? "No exchange order this pass"} />
+          <Stat
+            label="Exchange"
+            value={live?.positionStatus ?? "unconfirmed"}
+            hint={
+              live?.positionSymbol
+                ? `${live.positionSymbol} remaining ${live.positionSize ?? "unconfirmed"}`
+                : "Flat only after an exchange read"
+            }
+          />
+          <Stat label="Stop" value={live?.stopConfirmed ? "confirmed" : "not confirmed"} hint="Pending or open reduce-only stop" />
+          <Stat label="Latest" value={live?.lastStatus ?? "idle"} hint={live?.executionAt ?? "No execution yet"} />
+          <Stat label="Error" value={live?.lastError ? "see hint" : "none"} hint={live?.lastError ?? "No exchange error"} />
           <Stat label="Fees" value={inr(live?.feesInr)} hint="Both sides, reserved" />
           <Stat label="Funding" value={inr(live?.fundingInr)} hint="Adverse funding reserved" />
           <Stat
@@ -188,7 +212,7 @@ export function DeskDashboard({
           <Stat
             label="Wallet loss"
             value={inr(live?.walletLossInr)}
-            hint="INR total drop since arm. The 3% check."
+            hint="INR total drop since arm. Fixed ₹500 gate. A gap, a rejected close, or an unreadable book can lose more."
             valueClass={tone(-(live?.walletLossInr ?? 0))}
           />
         </div>
@@ -228,7 +252,7 @@ export function DeskDashboard({
               void readLiveAccount()
                 .then((probe) => {
                   setAccountNote(
-                    `${probe.host}. ${probe.suitable ? "Suitable" : "Not suitable"}. ${probe.reason} Mode ${probe.marginMode ?? "unread"}. Positions ${probe.positionCount}. Orders ${probe.orderCount}. Leverage ${probe.leverage ?? "unread"}. Product ${probe.product?.symbol ?? "none"} ${probe.product?.settlingAsset ?? "—"}/${probe.product?.quotingAsset ?? "—"} ${probe.product?.contractValue ?? ""}.`.trim(),
+                    `${probe.host}. ${probe.suitable ? "Suitable" : "Not suitable"}. ${probe.reason} Wallet user ${probe.walletUserId ?? "unread"}. Trading-preferences identity ${probe.identityVerified ? "verified" : "unverified"}. Margin source ${probe.marginModeSource ?? "unverified"}. Sub-accounts returned ${probe.marginAccounts.length}: ${probe.marginAccounts.map((account) => `id=${account.id ?? "unread"}, sub=${account.isSubAccount ?? "unread"}, margin=${account.marginMode ?? "unread"}, walletMatch=${account.matchesWalletUserId}`).join(" | ") || "none"}. Mode ${probe.marginMode ?? "unread"}. Positions ${probe.positionCount}. Orders ${probe.orderCount}. Leverage ${probe.leverage ?? "unread"}. Product ${probe.product?.symbol ?? "none"} ${probe.product?.settlingAsset ?? "—"}/${probe.product?.quotingAsset ?? "—"} ${probe.product?.contractValue ?? ""}.`.trim(),
                   );
                   setLocalError(null);
                 })

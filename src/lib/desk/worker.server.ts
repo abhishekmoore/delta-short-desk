@@ -4,6 +4,9 @@ import { runDesk, runManagementPass } from "./cycle.server.ts";
 import { claimWorkerLease, releaseWorkerLease } from "./store.ts";
 import { resolveConfig } from "./types.ts";
 import { createDeskWorker } from "./worker.ts";
+import { noteLeaseEpoch, noteReadOnlyCycle } from "./live/authority.ts";
+import { acquireManagementAuthority, releaseManagementAuthority, stateDirFromEnv } from "./live/token-store.ts";
+import { whenLiveLockIdle } from "./live/lock.ts";
 
 const globalRef = globalThis as typeof globalThis & {
   __shortlineWorker?: { stop: () => void };
@@ -26,21 +29,33 @@ export function startDeskWorker(): void {
   if (globalRef.__shortlineWorker) return;
   const config = resolveConfig(process.env);
   const owner = `${hostname()}-${process.pid}`;
+  process.env.SHORTLINE_LEASE_OWNER = owner;
+  const stateDir = stateDirFromEnv();
   const worker = createDeskWorker({
     intervalMs: config.cycleIntervalMs,
     run: async (phase) => {
       const ttl = Math.max(config.cycleIntervalMs * 3, 90_000);
-      const claimed = await claimWorkerLease(owner, ttl).catch((error: unknown) => {
-        console.error(
-          "[shortline] lease failed",
-          redactSensitiveText(error instanceof Error ? error.message : "failed"),
-        );
-        return false;
-      });
-      if (!claimed) {
+      const claimed = await claimWorkerLease(owner, ttl).then(
+        (result) => result,
+        (error: unknown) => {
+          console.error(
+            "[shortline] lease failed",
+            redactSensitiveText(error instanceof Error ? error.message : "failed"),
+          );
+          return null;
+        },
+      );
+      if (claimed == null) {
+        noteLeaseEpoch(null);
+        if (phase === "manage") await runManagementPass();
+        else await runDesk();
+        return;
+      }
+      if (!claimed.granted) {
         console.warn("[shortline] another process holds the worker lease. This cycle was skipped.");
         return;
       }
+      noteLeaseEpoch(claimed.epoch);
       if (phase === "manage") await runManagementPass();
       else await runDesk();
     },
@@ -48,11 +63,24 @@ export function startDeskWorker(): void {
   globalRef.__shortlineWorker = worker;
   const stop = () => {
     worker.stop();
-    void releaseWorkerLease(owner).catch(() => undefined);
+    void whenLiveLockIdle().finally(async () => {
+      await releaseManagementAuthority();
+      await releaseWorkerLease(owner).catch(() => undefined);
+    });
   };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
-  void worker.start().catch((error: unknown) => {
+  void (async () => {
+    if (stateDir) {
+      const acquired = await acquireManagementAuthority(stateDir);
+      if (!acquired.ok) {
+        console.error("[shortline] management lock was not acquired", redactSensitiveText(acquired.reason));
+      } else {
+        noteReadOnlyCycle();
+      }
+    }
+    await worker.start();
+  })().catch((error: unknown) => {
     console.error(
       "[shortline] worker failed",
       redactSensitiveText(error instanceof Error ? error.message : "failed"),

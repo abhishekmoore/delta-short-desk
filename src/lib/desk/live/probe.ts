@@ -1,11 +1,12 @@
 import { createDeltaExchange } from "./http.ts";
-import { ACCOUNT_MARGIN_PATH, marginModeFromSubaccounts } from "./margin.ts";
+import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
-import { accountReadyForNewEntry, parseOrder, parsePosition, type RestingOrder } from "./reconcile.ts";
+import { accountReadyForNewEntry, readMarginedBook, readOrderBook } from "./reconcile.ts";
 import { ORDER_LIST_QUERY, type LiveCall, type LiveExchange } from "./session.ts";
 import { selectInrFuturesWallet } from "./wallet.ts";
 
 export type ProbeProduct = {
+  productId: number | null;
   symbol: string | null;
   contractType: string | null;
   notionalType: string | null;
@@ -15,26 +16,41 @@ export type ProbeProduct = {
   state: string | null;
 };
 
+export type MarginAccountDiagnostic = {
+  id: number | null;
+  isSubAccount: boolean | null;
+  marginMode: string | null;
+  matchesWalletUserId: boolean;
+};
+
 export type ProbeReport = {
   readOnly: true;
   suitable: boolean;
   reason: string;
   marginMode: string | null;
+  marginModeSource: string | null;
+  identityVerified: boolean;
   positionCount: number;
   orderCount: number;
   walletAvailableInr: number | null;
   walletTotalInr: number | null;
   walletUnitNote: string | null;
+  walletUserId: number | null;
+  marginAccounts: MarginAccountDiagnostic[];
   leverage: string | null;
   product: ProbeProduct | null;
   host: string;
   methodsUsed: string[];
 };
 
-function unwrap(body: unknown): unknown {
-  if (!body || typeof body !== "object") return body;
-  const record = body as { success?: unknown; result?: unknown };
-  return "result" in record ? record.result : body;
+function readEnvelopeList(body: unknown, label: string): { ok: true; rows: unknown[] } | { ok: false; reason: string } {
+  if (Array.isArray(body)) return { ok: true, rows: body };
+  if (!body || typeof body !== "object") return { ok: false, reason: `${label} response was not a list.` };
+  const record = body as Record<string, unknown>;
+  if (record.success === false) return { ok: false, reason: `${label} read was rejected.` };
+  if (!("result" in record)) return { ok: false, reason: `${label} response has no result.` };
+  if (!Array.isArray(record.result)) return { ok: false, reason: `${label} result was not a list.` };
+  return { ok: true, rows: record.result };
 }
 
 function assetSymbol(value: unknown): string | null {
@@ -50,7 +66,9 @@ function readProduct(row: unknown): ProbeProduct | null {
   const item = row as Record<string, unknown>;
   const symbol = typeof item.symbol === "string" ? item.symbol : null;
   if (!symbol && item.contract_value == null && item.contract_type == null) return null;
+  const idValue = Number(item.id);
   return {
+    productId: Number.isSafeInteger(idValue) && idValue > 0 ? idValue : null,
     symbol,
     contractType: typeof item.contract_type === "string" ? item.contract_type : null,
     notionalType: typeof item.notional_type === "string" ? item.notional_type : null,
@@ -67,11 +85,15 @@ function emptyProbe(reason: string): ProbeReport {
     suitable: false,
     reason,
     marginMode: null,
+    marginModeSource: null,
+    identityVerified: false,
     positionCount: 0,
     orderCount: 0,
     walletAvailableInr: null,
     walletTotalInr: null,
     walletUnitNote: null,
+    walletUserId: null,
+    marginAccounts: [],
     leverage: null,
     product: null,
     host: INDIA_API_ORIGIN,
@@ -81,30 +103,75 @@ function emptyProbe(reason: string): ProbeReport {
 
 /**
  * Authenticated reads only. Throws if a non-GET is attempted.
- * Does not place, cancel, or change margin mode or leverage.
+ * Position and order bodies use the strict parsers. An empty list is empty.
+ * A malformed row, missing result, rejected response, or truncated page is not
+ * flat and is not suitable. Does not place, cancel, or change margin or leverage.
  */
 export async function probeAccount(exchange: LiveExchange, productId: number | null): Promise<ProbeReport> {
   const methodsUsed: string[] = [];
-  const call = async (input: LiveCall) => {
+  const raw = async (input: LiveCall) => {
     if (input.method !== "GET") throw new Error(`Read-only probe refuses ${input.method} ${input.path}.`);
     methodsUsed.push(`GET ${input.path}`);
-    return unwrap(await exchange.call(input));
+    return exchange.call(input);
   };
-  const wallet = selectInrFuturesWallet(await call({ method: "GET", path: "/v2/wallet/balances" }));
-  const marginResolved =
-    "error" in wallet
-      ? { error: wallet.error }
-      : marginModeFromSubaccounts(await call({ method: "GET", path: ACCOUNT_MARGIN_PATH }), wallet.userId);
-  const marginMode = "marginMode" in marginResolved ? marginResolved.marginMode : null;
-  const marginError = "error" in marginResolved ? marginResolved.error : null;
-  const positionBody = await call({ method: "GET", path: "/v2/positions/margined" });
-  const positionRows = (Array.isArray(positionBody) ? positionBody : [])
-    .map(parsePosition)
-    .filter((row): row is NonNullable<typeof row> => row != null);
-  const orderBody = await call({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY });
-  const orderRows = (Array.isArray(orderBody) ? orderBody : [])
-    .map(parseOrder)
-    .filter((row): row is RestingOrder => row != null);
+  const call = async (input: LiveCall) => {
+    const body = await raw(input);
+    if (!body || typeof body !== "object") return body;
+    const record = body as { result?: unknown };
+    return "result" in record ? record.result : body;
+  };
+  const walletList = readEnvelopeList(await raw({ method: "GET", path: "/v2/wallet/balances" }), "Wallet");
+  let walletError: string | null = null;
+  const wallet = walletList.ok ? selectInrFuturesWallet(walletList.rows) : null;
+  if (!walletList.ok) walletError = walletList.reason;
+  else if (wallet && "error" in wallet) walletError = wallet.error;
+  const walletRow = wallet && !("error" in wallet) ? wallet : null;
+  let marginMode: string | null = null;
+  let marginModeSource: string | null = null;
+  let identityVerified = false;
+  let marginError: string | null = null;
+  let marginAccounts: MarginAccountDiagnostic[] = [];
+  if (walletRow) {
+    const marginList = readEnvelopeList(await raw({ method: "GET", path: ACCOUNT_MARGIN_PATH }), "Margin");
+    if (!marginList.ok) marginError = marginList.reason;
+    else {
+      marginAccounts = marginList.rows.map((row): MarginAccountDiagnostic => {
+        const item = row && typeof row === "object" ? (row as Record<string, unknown>) : {};
+        const idValue = Number(item.id);
+        return {
+          id: Number.isFinite(idValue) ? idValue : null,
+          isSubAccount: typeof item.is_sub_account === "boolean" ? item.is_sub_account : null,
+          marginMode: typeof item.margin_mode === "string" ? item.margin_mode : null,
+          matchesWalletUserId: Number.isFinite(idValue) && idValue === walletRow.userId,
+        };
+      });
+      const preferences = await raw({ method: "GET", path: ACCOUNT_PREFERENCES_PATH });
+      const resolvedMode = marginModeFromSubaccounts(
+        marginList.rows,
+        walletRow.userId,
+        preferences,
+        process.env.DELTA_MARGIN_MODE_MANUAL_CONFIRMATION,
+      );
+      identityVerified = !("error" in resolvedMode);
+      if ("marginMode" in resolvedMode) {
+        marginMode = resolvedMode.marginMode;
+        marginModeSource = resolvedMode.source;
+      } else marginError = resolvedMode.error;
+    }
+  } else {
+    marginError = walletError;
+  }
+  const positionBook = readMarginedBook(await raw({ method: "GET", path: "/v2/positions/margined" }));
+  const orderBook = readOrderBook(await raw({ method: "GET", path: "/v2/orders", query: ORDER_LIST_QUERY }));
+  const positionRows = positionBook.ok ? positionBook.positions : [];
+  const orderRows = orderBook.ok && !orderBook.truncated ? orderBook.orders : [];
+  const bookError = !positionBook.ok
+    ? positionBook.reason
+    : !orderBook.ok
+      ? orderBook.reason
+      : orderBook.truncated
+        ? "The order list was truncated. The order book was not treated as empty."
+        : null;
   const productBody = await call({
     method: "GET",
     path: "/v2/products",
@@ -116,24 +183,27 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
     ? readProduct(await call({ method: "GET", path: `/v2/products/${encodeURIComponent(focus.symbol)}` }))
     : null;
   const product = focused ?? listed;
-  const leverageProductId = productId ?? focus?.productId ?? null;
+  const leverageProductId = productId ?? focus?.productId ?? product?.productId ?? null;
   let leverage: string | null = null;
   if (leverageProductId != null) {
     const lev = await call({ method: "GET", path: `/v2/products/${leverageProductId}/orders/leverage` });
     if (lev && typeof lev === "object" && "leverage" in lev) leverage = String((lev as { leverage: unknown }).leverage);
   }
   const ready = accountReadyForNewEntry({ marginMode, positions: positionRows, orders: orderRows });
-  const walletError = "error" in wallet ? wallet.error : null;
   return {
     readOnly: true,
-    suitable: ready.ok && walletError == null,
-    reason: marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
+    suitable: bookError == null && walletError == null && ready.ok,
+    reason: bookError ?? walletError ?? marginError ?? (ready.ok ? "Flat isolated account. No order was sent." : ready.error),
     marginMode,
+    marginModeSource,
+    identityVerified,
     positionCount: positionRows.length,
     orderCount: orderRows.length,
-    walletAvailableInr: "error" in wallet ? null : wallet.available,
-    walletTotalInr: "error" in wallet ? null : wallet.total,
-    walletUnitNote: "error" in wallet ? null : wallet.unitNote,
+    walletAvailableInr: walletRow ? walletRow.available : null,
+    walletTotalInr: walletRow ? walletRow.total : null,
+    walletUnitNote: walletRow ? walletRow.unitNote : null,
+    walletUserId: walletRow ? walletRow.userId : null,
+    marginAccounts,
     leverage,
     product,
     host: INDIA_API_ORIGIN,

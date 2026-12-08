@@ -12,7 +12,7 @@ import { executeDeskCycle } from "./cycle.ts";
 import { coldView } from "./view.ts";
 import { emptyRuntime } from "./health.ts";
 import { freshAccount, openShort } from "./paper.ts";
-import { claimWorkerLease, loadBook, releaseWorkerLease, saveCycle } from "./store.ts";
+import { claimWorkerLease, loadBook, releaseWorkerLease, renewWorkerLease, saveCycle } from "./store.ts";
 import { DEFAULT_CONFIG, type QueuedProposal, type Quote, type ScannerReport, type TokenProfile } from "./types.ts";
 
 const NOW = Date.parse("2026-12-07T12:00:00.000Z");
@@ -78,7 +78,7 @@ async function openDb(): Promise<{ dir: string; db: PGlite; sql: Sql; close: () 
   const db = new PGlite({ dataDir: dir });
   await db.waitReady;
   const root = path.resolve(import.meta.dirname, "../../..");
-  for (const name of ["0002_shortline.sql", "0003_shortline_reliability.sql"]) {
+  for (const name of ["0002_shortline.sql", "0003_shortline_reliability.sql", "0006_shortline_lease_epoch.sql"]) {
     await db.exec(readFileSync(path.join(root, "migrations", name), "utf8"));
   }
   return {
@@ -223,11 +223,22 @@ describe("durable paper book", () => {
   it("keeps one worker lease and gives Agent 4 the saved token history on the next cycle", async () => {
     const client = sql;
     if (!client) throw new Error("db missing");
-    assert.equal(await claimWorkerLease("owner-a", 60_000, client), true);
-    assert.equal(await claimWorkerLease("owner-b", 60_000, client), false);
-    assert.equal(await claimWorkerLease("owner-a", 60_000, client), true);
+    const first = await claimWorkerLease("owner-a", 60_000, client);
+    const blocked = await claimWorkerLease("owner-b", 60_000, client);
+    const renewed = await claimWorkerLease("owner-a", 60_000, client);
+    assert.equal(first.granted, true);
+    assert.equal(blocked.granted, false);
+    assert.equal(renewed.granted, true);
+    if (first.granted && renewed.granted) assert.equal(renewed.epoch, first.epoch);
     await releaseWorkerLease("owner-a", client);
-    assert.equal(await claimWorkerLease("owner-b", 60_000, client), true);
+    const taken = await claimWorkerLease("owner-b", 60_000, client);
+    assert.equal(taken.granted, true);
+    if (first.granted && taken.granted) assert.equal(taken.epoch, first.epoch + 1);
+    if (taken.granted) {
+      assert.equal(await renewWorkerLease("owner-b", taken.epoch, 60_000, client), true);
+      assert.equal(await renewWorkerLease("owner-a", taken.epoch, 60_000, client), false);
+      assert.equal(await renewWorkerLease("owner-b", taken.epoch + 9, 60_000, client), false);
+    }
 
     const profile: TokenProfile = {
       symbol: "TRAPUSD",

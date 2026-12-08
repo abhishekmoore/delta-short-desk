@@ -222,20 +222,40 @@ export async function loadRuntime(sql?: Sql): Promise<RuntimeSnapshot> {
   };
 }
 
-export async function claimWorkerLease(owner: string, ttlMs: number, sql?: Sql): Promise<boolean> {
+export type LeaseClaim = { granted: true; epoch: number } | { granted: false; epoch: null };
+
+export async function claimWorkerLease(owner: string, ttlMs: number, sql?: Sql): Promise<LeaseClaim> {
   const db = sql ?? (await getSql());
-  const rows = await db.query<{ id: string }>(
-    `insert into desk_runtime (id, owner, lease_until, cycle_status, recovery_ok, entries_blocked, heartbeat_at)
-     values ('primary', $1, now() + ($2::int * interval '1 millisecond'), 'leased', false, true, now())
+  const rows = await db.query<{ lease_epoch: number | string }>(
+    `insert into desk_runtime (id, owner, lease_until, cycle_status, recovery_ok, entries_blocked, heartbeat_at, lease_epoch)
+     values ('primary', $1, now() + ($2::int * interval '1 millisecond'), 'leased', false, true, now(), 1)
      on conflict (id) do update set
        owner = excluded.owner,
        lease_until = excluded.lease_until,
-       heartbeat_at = now()
+       heartbeat_at = now(),
+       lease_epoch = case
+         when desk_runtime.owner = excluded.owner then desk_runtime.lease_epoch
+         else desk_runtime.lease_epoch + 1
+       end
      where desk_runtime.lease_until is null
         or desk_runtime.lease_until < now()
         or desk_runtime.owner = excluded.owner
-     returning id`,
+     returning lease_epoch`,
     [owner, ttlMs],
+  );
+  const epoch = Number(rows[0]?.lease_epoch);
+  if (!rows[0] || !Number.isFinite(epoch)) return { granted: false, epoch: null };
+  return { granted: true, epoch };
+}
+
+export async function renewWorkerLease(owner: string, epoch: number, ttlMs: number, sql?: Sql): Promise<boolean> {
+  const db = sql ?? (await getSql());
+  const rows = await db.query<{ lease_epoch: number | string }>(
+    `update desk_runtime
+     set lease_until = now() + ($3::int * interval '1 millisecond'), heartbeat_at = now()
+     where id = 'primary' and owner = $1 and lease_epoch = $2
+     returning lease_epoch`,
+    [owner, epoch, ttlMs],
   );
   return rows.length > 0;
 }

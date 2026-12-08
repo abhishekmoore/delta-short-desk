@@ -87,7 +87,7 @@ describe("existing production database", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("applies only 0001_auth.sql after 0004 and 0005 and keeps the book", async () => {
+  it("applies auth and the lease epoch after 0005 and keeps the book", async () => {
     await db.waitReady;
     await db.exec(
       "create table if not exists _migrations (name text primary key, applied_at timestamptz not null default now())",
@@ -126,7 +126,7 @@ describe("existing production database", () => {
       "0004_shortline_live.sql",
       "0005_shortline_live_total.sql",
     ]);
-    assert.deepEqual(pending.map((item) => item.name), ["0001_auth.sql"]);
+    assert.deepEqual(pending.map((item) => item.name), ["0001_auth.sql", "0006_shortline_lease_epoch.sql"]);
 
     const adapter = {
       query: (text: string, params?: unknown[]) => db.query(text, params),
@@ -139,12 +139,25 @@ describe("existing production database", () => {
         }),
     };
     const first = await applyPendingMigrations(migrationsDir, adapter);
-    assert.deepEqual(first, ["0001_auth.sql"]);
-    assert.deepEqual(await snapshot(db), before);
+    assert.deepEqual(first, ["0001_auth.sql", "0006_shortline_lease_epoch.sql"]);
+    const migrated = await snapshot(db);
+    assert.deepEqual(
+      migrated.map((entry) =>
+        entry.table === "desk_runtime"
+          ? {
+              ...entry,
+              rows: (entry.rows as Record<string, unknown>[]).map(({ lease_epoch: _epoch, ...row }) => row),
+            }
+          : entry,
+      ),
+      before,
+    );
+    const runtime = (migrated.find((entry) => entry.table === "desk_runtime")?.rows as Record<string, unknown>[] | undefined)?.[0];
+    assert.equal(Number(runtime?.lease_epoch), 0);
     const second = await applyPendingMigrations(migrationsDir, adapter);
     assert.deepEqual(second, []);
     await db.exec(authSql);
-    assert.deepEqual(await snapshot(db), before);
+    assert.deepEqual(await snapshot(db), migrated);
 
     await db.exec(`
       insert into "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt")
@@ -155,7 +168,7 @@ describe("existing production database", () => {
     const traced = tracing(asSql(db as unknown as Queryable));
     const created = await syncAdministrator(traced.sql, { email: ADMIN, passwordHash: HASH_A });
     assert.deepEqual(created, { removedUsers: 1, outcome: "created" });
-    assert.deepEqual(await snapshot(db), before);
+    assert.deepEqual(await snapshot(db), migrated);
     const users = await db.query(`select "email" from "user" order by "email"`);
     assert.deepEqual(users.rows, [{ email: ADMIN }]);
     const otherSessions = await db.query(`select "id" from "session" where "userId" = 'other'`);
@@ -174,7 +187,7 @@ describe("existing production database", () => {
     assert.deepEqual(restart, { removedUsers: 0, outcome: "unchanged" });
     const kept = await db.query(`select "token" from "session"`);
     assert.deepEqual(kept.rows, [{ token: "admin-token" }]);
-    assert.deepEqual(await snapshot(db), before);
+    assert.deepEqual(await snapshot(db), migrated);
 
     const rotated = await syncAdministrator(asSql(db as unknown as Queryable), {
       email: ADMIN,
@@ -185,7 +198,7 @@ describe("existing production database", () => {
     assert.equal(afterRotate.rows.length, 0);
     const stored = await db.query<Record<string, unknown>>(`select "password" from "account"`);
     assert.equal(stored.rows[0]?.password, HASH_B);
-    assert.deepEqual(await snapshot(db), before);
+    assert.deepEqual(await snapshot(db), migrated);
     const book = await db.query<Record<string, unknown>>("select cash, realized_pnl from paper_account");
     assert.equal(Number(book.rows[0]?.cash), 12345);
     assert.equal(Number(book.rows[0]?.realized_pnl), -3);
