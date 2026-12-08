@@ -12,32 +12,50 @@ export type DeskMonitor = {
   manual: boolean;
 };
 
-let monitor: DeskMonitor = {
-  databaseUnavailable: false,
-  observeOnly: false,
-  authorityRevoked: false,
-  auditUnsaved: false,
-  phrase: null,
-  manual: false,
+type AuthorityState = {
+  monitor: DeskMonitor;
+  leaseEpoch: number | null;
+  readOnlyCycle: boolean;
 };
-let leaseEpoch: number | null = null;
-let readOnlyCycle = false;
+
+// Nitro can emit the worker and server actions into separate chunks. A module-local
+// variable is then duplicated, so the worker's lease epoch is invisible to ARM/KILL.
+// Keep the authority state on globalThis: every bundled copy in this Node process
+// resolves the same object, while a process restart starts with a clean state.
+const authorityGlobal = globalThis as typeof globalThis & {
+  __shortlineAuthorityState?: AuthorityState;
+};
+
+const state: AuthorityState =
+  authorityGlobal.__shortlineAuthorityState ??=
+    {
+      monitor: {
+        databaseUnavailable: false,
+        observeOnly: false,
+        authorityRevoked: false,
+        auditUnsaved: false,
+        phrase: null,
+        manual: false,
+      },
+      leaseEpoch: null,
+      readOnlyCycle: false,
+    };
 
 export function peekDeskMonitor(): DeskMonitor {
-  return { ...monitor };
+  return { ...state.monitor };
 }
 
 export function setDeskMonitor(next: Partial<DeskMonitor>): void {
-  monitor = { ...monitor, ...next };
+  state.monitor = { ...state.monitor, ...next };
 }
 
 export function noteLeaseEpoch(epoch: number | null): void {
   if (epoch == null) {
-    leaseEpoch = null;
+    state.leaseEpoch = null;
     return;
   }
-  if (leaseEpoch !== epoch) readOnlyCycle = true;
-  leaseEpoch = epoch;
+  if (state.leaseEpoch !== epoch) state.state.readOnlyCycle = true;
+  state.leaseEpoch = epoch;
 }
 
 export function noteReadOnlyCycle(): void {
@@ -45,22 +63,22 @@ export function noteReadOnlyCycle(): void {
 }
 
 export function consumeReadOnlyCycle(): boolean {
-  const value = readOnlyCycle;
-  readOnlyCycle = false;
+  const value = state.readOnlyCycle;
+  state.readOnlyCycle = false;
   return value;
 }
 
 export function currentLeaseEpoch(): number | null {
-  return leaseEpoch;
+  return state.leaseEpoch;
 }
 
 async function renewIfFenced(): Promise<boolean> {
-  if (leaseEpoch == null) return true;
+  if (state.leaseEpoch == null) return true;
   const owner = process.env.SHORTLINE_LEASE_OWNER?.trim() || "";
   if (!owner) return false;
   const ttl = Math.max(resolveConfig(process.env).cycleIntervalMs * 3, 90_000);
   try {
-    return await renewWorkerLease(owner, leaseEpoch, ttl);
+    return await renewWorkerLease(owner, state.leaseEpoch, ttl);
   } catch {
     return false;
   }
