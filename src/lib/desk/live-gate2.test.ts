@@ -407,6 +407,7 @@ function scripted(handler: (call: LiveCall) => unknown) {
         calls.push(input);
         const custom = handler(input);
         if (custom !== undefined) return custom;
+        if (input.path === "/v2/wallet/transactions") return { success: true, result: [], meta: { after: null, before: null } };
         if (input.path === "/v2/sub_accounts") return ok([{ id: 42, margin_mode: "isolated", is_sub_account: false }]);
         if (input.path === "/v2/wallet/balances") {
           return ok([{ asset_symbol: "INR", available_balance: "100000", balance: "250000", user_id: 42 }]);
@@ -431,7 +432,7 @@ test("entries and risk off still restore a stop from the fresh size and do not s
   let stopSize = 0;
   const book = scripted((call) => {
     if (call.path === "/v2/positions/margined") return ok([shortRow]);
-    if (call.path === "/v2/orders" && call.method === "GET") return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: "stop", stop_order_type: "stop_loss_order", reduce_only: "true", side: "buy", size: stopSize, state: "pending" }] : []);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: stableStopClientId("current", 27, 4), stop_order_type: "stop_loss_order", stop_price: "11", stop_trigger_method: "mark_price", reduce_only: "true", side: "buy", size: stopSize, state: "pending" }] : []);
     if (call.body?.stop_order_type === "stop_loss_order") {
       stopSize = Number(call.body.size);
       return ok({ id: 8 });
@@ -672,7 +673,7 @@ test("a database outage restores the bound stop at the fresh size and does not e
         return ok({ id: 8 });
       }
       if (call.path === "/v2/orders" && call.method === "GET") {
-        return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: "stop", stop_order_type: "stop_loss_order", reduce_only: "true", side: "buy", size: stopSize, state: "open" }] : []);
+        return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: stableStopClientId("current", 27, 1), stop_order_type: "stop_loss_order", stop_price: "11", stop_trigger_method: "mark_price", reduce_only: "true", side: "buy", size: stopSize, state: "open" }] : []);
       }
       return undefined;
     });
