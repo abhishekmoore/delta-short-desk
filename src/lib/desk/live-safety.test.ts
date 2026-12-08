@@ -109,6 +109,7 @@ function scripted(handler: (call: LiveCall) => unknown) {
         calls.push(input);
         const custom = handler(input);
         if (custom !== undefined) return custom;
+        if (input.path === "/v2/users/trading_preferences") return { success: true, result: { user_id: 42 } };
         if (input.path === "/v2/sub_accounts") {
           return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
         }
