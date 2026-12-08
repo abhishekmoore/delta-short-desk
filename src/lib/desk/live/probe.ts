@@ -6,6 +6,7 @@ import { ORDER_LIST_QUERY, type LiveCall, type LiveExchange } from "./session.ts
 import { selectInrFuturesWallet } from "./wallet.ts";
 
 export type ProbeProduct = {
+  productId: number | null;
   symbol: string | null;
   contractType: string | null;
   notionalType: string | null;
@@ -65,7 +66,9 @@ function readProduct(row: unknown): ProbeProduct | null {
   const item = row as Record<string, unknown>;
   const symbol = typeof item.symbol === "string" ? item.symbol : null;
   if (!symbol && item.contract_value == null && item.contract_type == null) return null;
+  const idValue = Number(item.id);
   return {
+    productId: Number.isSafeInteger(idValue) && idValue > 0 ? idValue : null,
     symbol,
     contractType: typeof item.contract_type === "string" ? item.contract_type : null,
     notionalType: typeof item.notional_type === "string" ? item.notional_type : null,
@@ -180,7 +183,7 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
     ? readProduct(await call({ method: "GET", path: `/v2/products/${encodeURIComponent(focus.symbol)}` }))
     : null;
   const product = focused ?? listed;
-  const leverageProductId = productId ?? focus?.productId ?? null;
+  const leverageProductId = productId ?? focus?.productId ?? product?.productId ?? null;
   let leverage: string | null = null;
   if (leverageProductId != null) {
     const lev = await call({ method: "GET", path: `/v2/products/${leverageProductId}/orders/leverage` });
