@@ -1,7 +1,7 @@
 let chain: Promise<unknown> = Promise.resolve();
 let executions = 0;
 
-/** One queue for worker cycles, KILL LIVE, and RETURN TO PAPER. */
+/** One queue for worker cycles, ARM LIVE TRIAL, KILL LIVE, and RETURN TO PAPER. */
 export function withLiveLock<T>(fn: () => Promise<T>): Promise<T> {
   const run = chain.then(fn, fn);
   chain = run.then(

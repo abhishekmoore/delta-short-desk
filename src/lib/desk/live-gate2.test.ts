@@ -24,7 +24,9 @@ import {
 } from "./live/token.ts";
 import { classifyClientLookup, decideManagement, type PositionView } from "./live/outage-policy.ts";
 import { runOutageManagement } from "./live/outage.ts";
-import { gateOutagePost } from "./live/authority.ts";
+import { gateOutagePost, currentLeaseEpoch, noteLeaseEpoch } from "./live/authority.ts";
+import { armLiveTrial, killLiveTrial, returnToPaper, type LivePanel } from "./live/control.ts";
+import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, TRIAL_MS, type TrialRow } from "./live/gate.ts";
 import { runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import {
   acquireManagementAuthority,
@@ -886,3 +888,396 @@ test("a token symlink or a world-readable token revokes management and is not re
   assert.equal((await lstat(path.join(linkDir, "management-token.json"))).isSymbolicLink(), true);
   await rm(linkDir, { recursive: true, force: true });
 });
+
+function defer() {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function trialRow(patch: Partial<TrialRow> = {}): TrialRow {
+  return {
+    id: "current",
+    armedAt: NOW - TRIAL_MS - 5_000,
+    expiresAt: NOW - 1,
+    killedAt: null,
+    releasedAt: null,
+    armedAvailableInr: 100,
+    armedTotalInr: 250,
+    ...patch,
+  };
+}
+
+function memoryTrial(initial: TrialRow | null) {
+  let trial = initial == null ? null : { ...initial };
+  const saves: TrialRow[] = [];
+  return {
+    saves,
+    loadTrial: async () => (trial == null ? null : { ...trial }),
+    saveTrial: async (next: TrialRow) => {
+      trial = { ...next };
+      saves.push({ ...next });
+    },
+    read: () => (trial == null ? null : { ...trial }),
+    write: (next: TrialRow | null) => {
+      trial = next == null ? null : { ...next };
+    },
+  };
+}
+
+function goodProbe() {
+  return {
+    readOnly: true as const,
+    suitable: true,
+    reason: "Flat isolated account. No order was sent.",
+    marginMode: "isolated",
+    positionCount: 0,
+    orderCount: 0,
+    walletAvailableInr: 1000,
+    walletTotalInr: 2000,
+    walletUnitNote: null,
+    leverage: null,
+    product: null,
+    host: "https://api.india.delta.exchange",
+    methodsUsed: ["GET /v2/wallet/balances"],
+  };
+}
+
+const quietPanel = async () => ({}) as LivePanel;
+
+async function withAdminEnv(run: () => Promise<void>): Promise<void> {
+  const previous = {
+    key: process.env.DELTA_API_KEY,
+    secret: process.env.DELTA_API_SECRET,
+    unlock: process.env.DESK_LIVE_UNLOCK,
+    owner: process.env.SHORTLINE_LEASE_OWNER,
+    dir: process.env.SHORTLINE_STATE_DIR,
+    epoch: currentLeaseEpoch(),
+  };
+  process.env.DELTA_API_KEY = "test-key";
+  process.env.DELTA_API_SECRET = "test-secret";
+  process.env.DESK_LIVE_UNLOCK = "I_UNDERSTAND_LIVE_RISK";
+  delete process.env.SHORTLINE_LEASE_OWNER;
+  delete process.env.SHORTLINE_STATE_DIR;
+  noteLeaseEpoch(null);
+  try {
+    await run();
+  } finally {
+    if (previous.key == null) delete process.env.DELTA_API_KEY;
+    else process.env.DELTA_API_KEY = previous.key;
+    if (previous.secret == null) delete process.env.DELTA_API_SECRET;
+    else process.env.DELTA_API_SECRET = previous.secret;
+    if (previous.unlock == null) delete process.env.DESK_LIVE_UNLOCK;
+    else process.env.DESK_LIVE_UNLOCK = previous.unlock;
+    if (previous.owner == null) delete process.env.SHORTLINE_LEASE_OWNER;
+    else process.env.SHORTLINE_LEASE_OWNER = previous.owner;
+    if (previous.dir == null) delete process.env.SHORTLINE_STATE_DIR;
+    else process.env.SHORTLINE_STATE_DIR = previous.dir;
+    noteLeaseEpoch(previous.epoch);
+  }
+}
+
+test("two simultaneous arm requests cannot both create a trial", async () => {
+  await withAdminEnv(async () => {
+    const store = memoryTrial(null);
+    const hold = defer();
+    const entered = defer();
+    let probes = 0;
+    const io = {
+      loadTrial: store.loadTrial,
+      saveTrial: store.saveTrial,
+      auditLive: async () => undefined,
+      panel: quietPanel,
+      probeAccount: async () => {
+        probes += 1;
+        if (probes === 1) {
+          entered.resolve();
+          await hold.promise;
+        }
+        return goodProbe();
+      },
+    };
+    const first = armLiveTrial(ARM_PHRASE, NOW, io);
+    try {
+      await entered.promise;
+      const second = armLiveTrial(ARM_PHRASE, NOW, io);
+      await Promise.resolve();
+      assert.equal(probes, 1);
+      hold.resolve();
+      const settled = await Promise.allSettled([first, second]);
+      const saved = settled.filter((item) => item.status === "fulfilled");
+      const refused = settled.filter((item) => item.status === "rejected");
+      assert.equal(saved.length, 1);
+      assert.equal(refused.length, 1);
+      assert.match(String((refused[0] as PromiseRejectedResult).reason), /already armed/);
+      assert.equal(store.saves.length, 1);
+      assert.equal(store.read()?.killedAt, null);
+      assert.equal(store.read()?.releasedAt, null);
+      assert.equal(store.read()?.armedAvailableInr, 1000);
+    } finally {
+      hold.resolve();
+      await first.catch(() => undefined);
+    }
+  });
+});
+
+test("an armed trial is not overwritten by another arm", async () => {
+  await withAdminEnv(async () => {
+    const initial = trialRow({ armedAt: NOW - 60_000, expiresAt: NOW + 60_000, armedAvailableInr: 80 });
+    const store = memoryTrial(initial);
+    let probes = 0;
+    const io = {
+      loadTrial: store.loadTrial,
+      saveTrial: store.saveTrial,
+      auditLive: async () => undefined,
+      panel: quietPanel,
+      probeAccount: async () => {
+        probes += 1;
+        return goodProbe();
+      },
+    };
+    const settled = await Promise.allSettled([armLiveTrial(ARM_PHRASE, NOW, io), armLiveTrial(ARM_PHRASE, NOW, io)]);
+    assert.equal(settled.every((item) => item.status === "rejected"), true);
+    for (const item of settled) {
+      if (item.status === "rejected") assert.match(String(item.reason), /already armed/);
+    }
+    assert.equal(probes, 0);
+    assert.equal(store.saves.length, 0);
+    assert.deepEqual(store.read(), initial);
+  });
+});
+
+test("arm racing with kill cannot clear the kill latch", async () => {
+  await withAdminEnv(async () => {
+    const store = memoryTrial(trialRow());
+    const hold = defer();
+    const entered = defer();
+    const io = {
+      loadTrial: store.loadTrial,
+      saveTrial: store.saveTrial,
+      auditLive: async () => undefined,
+      panel: quietPanel,
+      probeAccount: async () => {
+        const current = store.read();
+        if (current) store.write({ ...current, killedAt: NOW });
+        entered.resolve();
+        await hold.promise;
+        return goodProbe();
+      },
+    };
+    const arming = armLiveTrial(ARM_PHRASE, NOW, io);
+    try {
+      await entered.promise;
+      let killFinished = false;
+      const killing = killLiveTrial(KILL_PHRASE, NOW + 5, io).finally(() => {
+        killFinished = true;
+      });
+      await Promise.resolve();
+      assert.equal(killFinished, false);
+      hold.resolve();
+      await assert.rejects(arming, /The trial changed during arm/);
+      await killing;
+      assert.equal(store.saves.every((row) => row.killedAt != null), true);
+      assert.notEqual(store.read()?.killedAt, null);
+    } finally {
+      hold.resolve();
+      await arming.catch(() => undefined);
+    }
+  });
+});
+
+test("arm racing with return to paper cannot overwrite the release", async () => {
+  await withAdminEnv(async () => {
+    const store = memoryTrial(trialRow());
+    const hold = defer();
+    const entered = defer();
+    let bookReads = 0;
+    const io = {
+      loadTrial: store.loadTrial,
+      saveTrial: store.saveTrial,
+      auditLive: async () => undefined,
+      panel: quietPanel,
+      readExchangeBook: async () => {
+        bookReads += 1;
+        return { sizes: [], orderBook: "empty" as const };
+      },
+      probeAccount: async () => {
+        const current = store.read();
+        if (current) store.write({ ...current, releasedAt: NOW });
+        entered.resolve();
+        await hold.promise;
+        return goodProbe();
+      },
+    };
+    const arming = armLiveTrial(ARM_PHRASE, NOW, io);
+    try {
+      await entered.promise;
+      let releaseFinished = false;
+      const releasing = returnToPaper(PAPER_PHRASE, NOW + 5, io).finally(() => {
+        releaseFinished = true;
+      });
+      await Promise.resolve();
+      assert.equal(releaseFinished, false);
+      assert.equal(bookReads, 0);
+      hold.resolve();
+      await assert.rejects(arming, /The trial changed during arm/);
+      await releasing;
+      assert.equal(bookReads, 0);
+      assert.equal(store.saves.every((row) => row.releasedAt != null), true);
+      assert.equal(store.read()?.releasedAt, NOW);
+    } finally {
+      hold.resolve();
+      await arming.catch(() => undefined);
+    }
+  });
+});
+
+test("a lost or unavailable worker lease refuses arm, kill, and return to paper", async () => {
+  await withAdminEnv(async () => {
+    const cases: Array<{ name: string; prepare: () => void; renew: () => Promise<boolean> }> = [
+      {
+        name: "missing epoch",
+        prepare: () => {
+          process.env.SHORTLINE_LEASE_OWNER = "worker-a";
+          noteLeaseEpoch(null);
+        },
+        renew: async () => true,
+      },
+      {
+        name: "renew refused",
+        prepare: () => {
+          process.env.SHORTLINE_LEASE_OWNER = "worker-a";
+          noteLeaseEpoch(4);
+        },
+        renew: async () => false,
+      },
+      {
+        name: "renew unavailable",
+        prepare: () => {
+          process.env.SHORTLINE_LEASE_OWNER = "worker-a";
+          noteLeaseEpoch(4);
+        },
+        renew: async () => {
+          throw new Error("lease store unavailable");
+        },
+      },
+    ];
+    for (const item of cases) {
+      item.prepare();
+      const store = memoryTrial(trialRow());
+      let probes = 0;
+      let renews = 0;
+      let bookReads = 0;
+      const io = {
+        loadTrial: store.loadTrial,
+        saveTrial: store.saveTrial,
+        auditLive: async () => undefined,
+        panel: quietPanel,
+        renewAdminLease: async () => {
+          renews += 1;
+          return item.renew();
+        },
+        readExchangeBook: async () => {
+          bookReads += 1;
+          return { sizes: [], orderBook: "empty" as const };
+        },
+        probeAccount: async () => {
+          probes += 1;
+          return goodProbe();
+        },
+      };
+      await assert.rejects(armLiveTrial(ARM_PHRASE, NOW, io), /Worker lease was lost/);
+      await assert.rejects(killLiveTrial(KILL_PHRASE, NOW, io), /Worker lease was lost/);
+      await assert.rejects(returnToPaper(PAPER_PHRASE, NOW, io), /Worker lease was lost/);
+      assert.equal(store.saves.length, 0, item.name);
+      assert.equal(bookReads, 0, item.name);
+      if (item.name === "missing epoch") {
+        assert.equal(renews, 0, item.name);
+        assert.equal(probes, 0, item.name);
+      }
+      assert.equal(store.read()?.killedAt, null);
+      assert.equal(store.read()?.releasedAt, null);
+      assert.equal(store.read()?.armedAvailableInr, 100);
+    }
+
+    noteLeaseEpoch(null);
+    delete process.env.SHORTLINE_LEASE_OWNER;
+    const store = memoryTrial(trialRow());
+    let checks = 0;
+    await assert.rejects(
+      armLiveTrial(ARM_PHRASE, NOW, {
+        loadTrial: store.loadTrial,
+        saveTrial: store.saveTrial,
+        auditLive: async () => undefined,
+        panel: quietPanel,
+        renewAdminLease: async () => {
+          checks += 1;
+          return checks === 1;
+        },
+        probeAccount: async () => goodProbe(),
+      }),
+      /Worker lease was lost/,
+    );
+    assert.equal(checks, 2);
+    assert.equal(store.saves.length, 0);
+  });
+});
+
+test("an expired trial can still be armed from a read-only probe and a changed row is not saved", async () => {
+  await withAdminEnv(async () => {
+    const calls: LiveCall[] = [];
+    const store = memoryTrial(trialRow());
+    await armLiveTrial(ARM_PHRASE, NOW, {
+      loadTrial: store.loadTrial,
+      saveTrial: store.saveTrial,
+      auditLive: async () => undefined,
+      panel: quietPanel,
+      exchange: {
+        async call(input) {
+          calls.push(input);
+          if (input.method !== "GET") throw new Error(`arm sent ${input.method} ${input.path}`);
+          if (input.path === "/v2/wallet/balances") {
+            return { success: true, result: [{ asset_symbol: "INR", available_balance: "100000", balance: "250000", user_id: 42 }] };
+          }
+          if (input.path === "/v2/sub_accounts") {
+            return { success: true, result: [{ id: 42, margin_mode: "isolated", is_sub_account: false }] };
+          }
+          if (input.path === "/v2/positions/margined" || input.path === "/v2/orders" || input.path === "/v2/products") {
+            return { success: true, result: [] };
+          }
+          return { success: true, result: [] };
+        },
+      },
+    });
+    assert.equal(calls.length > 0, true);
+    assert.equal(calls.every((call) => call.method === "GET"), true);
+    assert.equal(store.saves.length, 1);
+    assert.equal(store.read()?.armedAt, NOW);
+    assert.equal(store.read()?.expiresAt, NOW + TRIAL_MS);
+    assert.equal(store.read()?.killedAt, null);
+    assert.equal(store.read()?.releasedAt, null);
+    assert.equal(store.read()?.armedAvailableInr, 100000);
+
+    const moved = memoryTrial(trialRow({ armedAvailableInr: 100 }));
+    await assert.rejects(
+      armLiveTrial(ARM_PHRASE, NOW, {
+        loadTrial: moved.loadTrial,
+        saveTrial: moved.saveTrial,
+        auditLive: async () => undefined,
+        panel: quietPanel,
+        probeAccount: async () => {
+          const current = moved.read();
+          if (current) moved.write({ ...current, armedAvailableInr: 999 });
+          return goodProbe();
+        },
+      }),
+      /The trial changed during arm/,
+    );
+    assert.equal(moved.saves.length, 0);
+    assert.equal(moved.read()?.armedAvailableInr, 999);
+    assert.equal(moved.read()?.armedAt, NOW - TRIAL_MS - 5_000);
+  });
+});
+

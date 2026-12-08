@@ -4,8 +4,8 @@ import { auditLive, loadLastAudit, loadTrial, saveTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { readMarginedBook, readOrderBook } from "./reconcile.ts";
 import { presentExecution, releaseToPaperDecision } from "./safety.ts";
-import { ORDER_LIST_QUERY } from "./session.ts";
-import { probeAccount } from "./probe.ts";
+import { probeAccount, type ProbeReport } from "./probe.ts";
+import { ORDER_LIST_QUERY, type LiveExchange } from "./session.ts";
 import { liveExecutionInFlight, withLiveLock } from "./lock.ts";
 import { loadRuntime } from "../store.ts";
 import { resolveConfig } from "../types.ts";
@@ -164,8 +164,53 @@ export async function livePanel(now = Date.now()): Promise<LivePanel> {
   };
 }
 
+type ArmIo = {
+  loadTrial?: () => Promise<TrialRow | null>;
+  saveTrial?: (trial: TrialRow) => Promise<void>;
+  auditLive?: (kind: string, payload: unknown) => Promise<void>;
+  probeAccount?: (exchange: LiveExchange, productId: number | null) => Promise<ProbeReport>;
+  exchange?: LiveExchange;
+  renewAdminLease?: () => Promise<boolean>;
+  panel?: (now: number) => Promise<LivePanel>;
+  readExchangeBook?: () => Promise<{ sizes: number[] | null; orderBook: "empty" | "open" | "unknown" }>;
+};
+
+function refuseArmed(existing: TrialRow | null, now: number): void {
+  if (existing && existing.releasedAt == null && existing.killedAt == null && now < existing.expiresAt) {
+    throw new Error("A trial is already armed.");
+  }
+}
+
+function sameTrial(left: TrialRow | null, right: TrialRow | null): boolean {
+  if (left == null || right == null) return left == null && right == null;
+  return (
+    left.id === right.id &&
+    left.armedAt === right.armedAt &&
+    left.expiresAt === right.expiresAt &&
+    left.killedAt === right.killedAt &&
+    left.releasedAt === right.releasedAt &&
+    left.armedAvailableInr === right.armedAvailableInr &&
+    left.armedTotalInr === right.armedTotalInr
+  );
+}
+
+/** A missing epoch is not ownership when this process has a worker owner. A failed renew is a lost lease. */
+async function assertAdminLease(renew: () => Promise<boolean>): Promise<void> {
+  const owner = process.env.SHORTLINE_LEASE_OWNER?.trim() ?? "";
+  if (owner && currentLeaseEpoch() == null) {
+    throw new Error("Worker lease was lost. Nothing was sent.");
+  }
+  let held = false;
+  try {
+    held = await renew();
+  } catch {
+    held = false;
+  }
+  if (!held) throw new Error("Worker lease was lost. Nothing was sent.");
+}
+
 /** Manual only. Process start loads a saved trial if one exists. It never creates one. */
-export async function armLiveTrial(confirm: string, now = Date.now()): Promise<LivePanel> {
+export async function armLiveTrial(confirm: string, now = Date.now(), io?: ArmIo): Promise<LivePanel> {
   if (confirm !== ARM_PHRASE) throw new Error("Type ARM LIVE TRIAL to arm. Nothing was sent.");
   if (process.env.DESK_LIVE_UNLOCK !== UNLOCK_VALUE) {
     throw new Error("Set DESK_LIVE_UNLOCK=I_UNDERSTAND_LIVE_RISK on the server. The button alone cannot arm.");
@@ -173,15 +218,30 @@ export async function armLiveTrial(confirm: string, now = Date.now()): Promise<L
   const apiKey = process.env.DELTA_API_KEY?.trim() ?? "";
   const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
   if (!apiKey || !apiSecret) throw new Error("DELTA_API_KEY and DELTA_API_SECRET are missing. Nothing was sent.");
-  const existing = await loadTrial();
-  if (existing && existing.releasedAt == null && existing.killedAt == null && now < existing.expiresAt) {
-    throw new Error("A trial is already armed.");
-  }
-  const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
-  const probe = await probeAccount(exchange, null);
+  return withLiveLock(() => armLiveTrialLocked(now, apiKey, apiSecret, io));
+}
+
+async function armLiveTrialLocked(now: number, apiKey: string, apiSecret: string, io?: ArmIo): Promise<LivePanel> {
+  const load = io?.loadTrial ?? loadTrial;
+  const save = io?.saveTrial ?? saveTrial;
+  const audit = io?.auditLive ?? auditLive;
+  const renew = io?.renewAdminLease ?? renewAdminLease;
+  const probeFor = io?.probeAccount ?? probeAccount;
+  const panel = io?.panel ?? livePanel;
+  await assertAdminLease(renew);
+  const snapshot = await load();
+  refuseArmed(snapshot, now);
+  const exchange = io?.exchange ?? createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
+  const probe = await probeFor(exchange, null);
   if (!probe.suitable || probe.walletAvailableInr == null) {
     throw new Error(`${probe.reason} Nothing was sent.`);
   }
+  await assertAdminLease(renew);
+  const current = await load();
+  if (!sameTrial(snapshot, current)) {
+    throw new Error("The trial changed during arm. Nothing was sent.");
+  }
+  refuseArmed(current, now);
   const trial: TrialRow = {
     id: "current",
     armedAt: now,
@@ -191,31 +251,33 @@ export async function armLiveTrial(confirm: string, now = Date.now()): Promise<L
     armedAvailableInr: probe.walletAvailableInr,
     armedTotalInr: probe.walletTotalInr,
   };
-  await saveTrial(trial);
-  await auditLive("arm", { expiresAt: new Date(trial.expiresAt).toISOString(), availableInr: probe.walletAvailableInr });
-  return livePanel(now);
+  await save(trial);
+  await audit("arm", { expiresAt: new Date(trial.expiresAt).toISOString(), availableInr: probe.walletAvailableInr });
+  return panel(now);
 }
 
-export async function killLiveTrial(confirm: string, now = Date.now()): Promise<LivePanel> {
-  return withLiveLock(() => killLiveTrialLocked(confirm, now));
+export async function killLiveTrial(confirm: string, now = Date.now(), io?: ArmIo): Promise<LivePanel> {
+  return withLiveLock(() => killLiveTrialLocked(confirm, now, io));
 }
 
-async function killLiveTrialLocked(confirm: string, now: number): Promise<LivePanel> {
+async function killLiveTrialLocked(confirm: string, now: number, io?: ArmIo): Promise<LivePanel> {
   if (confirm !== KILL_PHRASE) throw new Error("Type KILL LIVE to stop. Nothing was sent.");
+  const load = io?.loadTrial ?? loadTrial;
+  const save = io?.saveTrial ?? saveTrial;
+  const audit = io?.auditLive ?? auditLive;
+  const panel = io?.panel ?? livePanel;
   let trial: TrialRow | null = null;
   let trialLoaded = true;
   try {
-    trial = await loadTrial();
+    trial = await load();
   } catch {
     trialLoaded = false;
   }
-  if (trialLoaded && !(await renewAdminLease())) {
-    throw new Error("Worker lease was lost. Nothing was sent.");
-  }
+  if (trialLoaded) await assertAdminLease(io?.renewAdminLease ?? renewAdminLease);
   if (trialLoaded) {
     if (!trial || trial.releasedAt != null) throw new Error("No live trial is armed.");
-    await saveTrial({ ...trial, killedAt: now });
-    await auditLive("kill", { at: new Date(now).toISOString() }).catch(() => {
+    await save({ ...trial, killedAt: now });
+    await audit("kill", { at: new Date(now).toISOString() }).catch(() => {
       setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. The kill latch was still written." });
     });
   }
@@ -260,23 +322,27 @@ async function killLiveTrialLocked(confirm: string, now: number): Promise<LivePa
       phrase: "KILL LATCHED. No order was sent. Set SHORTLINE_STATE_DIR before a close can be managed.",
     });
   }
-  return livePanel(now);
+  return panel(now);
 }
 
-export async function returnToPaper(confirm: string, now = Date.now()): Promise<LivePanel> {
-  return withLiveLock(() => returnToPaperLocked(confirm, now));
+export async function returnToPaper(confirm: string, now = Date.now(), io?: ArmIo): Promise<LivePanel> {
+  return withLiveLock(() => returnToPaperLocked(confirm, now, io));
 }
 
-async function returnToPaperLocked(confirm: string, now: number): Promise<LivePanel> {
+async function returnToPaperLocked(confirm: string, now: number, io?: ArmIo): Promise<LivePanel> {
   if (confirm !== PAPER_PHRASE) throw new Error("Type RETURN TO PAPER. Nothing was sent.");
+  const load = io?.loadTrial ?? loadTrial;
+  const save = io?.saveTrial ?? saveTrial;
+  const audit = io?.auditLive ?? auditLive;
+  const panel = io?.panel ?? livePanel;
   let trial: TrialRow | null = null;
   try {
-    trial = await loadTrial();
+    trial = await load();
   } catch {
     throw new Error("Database unavailable. Return to paper was not applied. Management continues.");
   }
-  if (!(await renewAdminLease())) throw new Error("Worker lease was lost. Nothing was sent.");
-  if (!trial || trial.releasedAt != null) return livePanel(now);
+  await assertAdminLease(io?.renewAdminLease ?? renewAdminLease);
+  if (!trial || trial.releasedAt != null) return panel(now);
   const dir = stateDirFromEnv();
   const token = dir && managementLockHeld() ? await readManagementToken(dir) : null;
   if (token?.inflight) {
@@ -286,7 +352,11 @@ async function returnToPaperLocked(confirm: string, now: number): Promise<LivePa
   const apiSecret = process.env.DELTA_API_SECRET?.trim() ?? "";
   let exchangeSizes: number[] | null = null;
   let orderBook: "empty" | "open" | "unknown" = "unknown";
-  if (apiKey && apiSecret) {
+  if (io?.readExchangeBook) {
+    const book = await io.readExchangeBook();
+    exchangeSizes = book.sizes;
+    orderBook = book.orderBook;
+  } else if (apiKey && apiSecret) {
     const exchange = createDeltaExchange({ apiBase: INDIA_API_ORIGIN, apiKey, apiSecret });
     try {
       exchangeSizes = openSizes(await exchange.call({ method: "GET", path: "/v2/positions/margined" }));
@@ -316,9 +386,9 @@ async function returnToPaperLocked(confirm: string, now: number): Promise<LivePa
       throw new Error("Management token was not updated. Return to paper was not applied.");
     }
   }
-  await saveTrial({ ...trial, releasedAt: now });
-  await auditLive("paper", { at: new Date(now).toISOString() }).catch(() => {
+  await save({ ...trial, releasedAt: now });
+  await audit("paper", { at: new Date(now).toISOString() }).catch(() => {
     setDeskMonitor({ auditUnsaved: true, manual: true, phrase: "AUDIT UNSAVED. Paper release was still written." });
   });
-  return livePanel(now);
+  return panel(now);
 }
