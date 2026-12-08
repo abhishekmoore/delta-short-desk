@@ -653,6 +653,38 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   assert.equal(overCap.limitInr, 500);
   assert.equal(overCap.breached, true);
 
+  const floating499 = measureDailyLoss({
+    armedAvailableInr: 5_000_000,
+    armedTotalInr: 5_000_000,
+    currentTotalInr: 5_000_000,
+    openPnlInr: -499,
+  });
+  const floating500 = measureDailyLoss({
+    armedAvailableInr: 5_000_000,
+    armedTotalInr: 5_000_000,
+    currentTotalInr: 5_000_000,
+    openPnlInr: -500,
+  });
+  const combined501 = measureDailyLoss({
+    armedAvailableInr: 5_000_000,
+    armedTotalInr: 4_999_800,
+    currentTotalInr: 4_999_800,
+    openPnlInr: -301,
+  });
+  assert.equal(floating499.measured && floating499.breached, false);
+  assert.equal(floating500.measured && floating500.breached, true);
+  assert.equal(combined501.measured && combined501.lossInr, 501);
+  assert.equal(combined501.measured && combined501.breached, true);
+  assert.equal(
+    measureDailyLoss({
+      armedAvailableInr: 5_000_000,
+      armedTotalInr: 5_000_000,
+      currentTotalInr: 5_000_000,
+      openPnlInr: null,
+    }).measured,
+    false,
+  );
+
   const tight = sizeIsolatedShort({
     availableInr: 100_000,
     armedAvailableInr: 10_000,
