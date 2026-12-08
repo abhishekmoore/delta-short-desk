@@ -636,9 +636,9 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   if ("error" in huge) return;
   assert.equal(huge.tradeLossCapInr, 60_000);
   assert.equal(huge.trialLossCapInr, 500);
-  const underCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_501 });
-  const atCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_500 });
-  const overCap = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 99_499 });
+  const underCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_501, openPnlInr: 0 });
+  const atCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_500, openPnlInr: 0 });
+  const overCap = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 99_499, openPnlInr: 0 });
   assert.equal(underCap.measured, true);
   assert.equal(atCap.measured, true);
   assert.equal(overCap.measured, true);
