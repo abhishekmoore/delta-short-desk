@@ -17,6 +17,8 @@ export type RestingOrder = {
   clientOrderId: string | null;
   productId: number;
   stopOrderType: string | null;
+  stopPrice: number | null;
+  stopTriggerMethod: string | null;
   reduceOnly: boolean;
   side: string;
   size: number;
@@ -124,6 +126,8 @@ export function parseOrder(row: unknown): RestingOrder | null {
     clientOrderId: item.client_order_id == null ? null : String(item.client_order_id),
     productId,
     stopOrderType: item.stop_order_type == null ? null : String(item.stop_order_type),
+    stopPrice: Number.isFinite(Number(item.stop_price)) && Number(item.stop_price) > 0 ? Number(item.stop_price) : null,
+    stopTriggerMethod: item.stop_trigger_method == null ? null : String(item.stop_trigger_method),
     reduceOnly: String(item.reduce_only) === "true" || item.reduce_only === true,
     side: String(item.side ?? ""),
     size: Number(item.size ?? 0) || 0,
@@ -189,6 +193,10 @@ function strictOrder(row: unknown): RestingOrder | null {
   if (!("stop_order_type" in item)) return null;
   const stopRaw = item.stop_order_type;
   if (stopRaw != null && typeof stopRaw !== "string") return null;
+  const stopPrice = item.stop_price == null ? null : Number(item.stop_price);
+  if (stopRaw === "stop_loss_order" && (!Number.isFinite(stopPrice) || !(stopPrice! > 0))) return null;
+  if (stopRaw === "stop_loss_order" && item.stop_trigger_method !== "mark_price") return null;
+  if (stopRaw !== "stop_loss_order" && stopPrice != null && (!Number.isFinite(stopPrice) || !(stopPrice > 0))) return null;
   const id = item.id == null ? null : Number(item.id);
   if (item.id != null && !Number.isFinite(id)) return null;
   const clientOrderId = item.client_order_id == null ? null : String(item.client_order_id);
@@ -199,6 +207,8 @@ function strictOrder(row: unknown): RestingOrder | null {
     clientOrderId: clientOrderId != null && clientOrderId.length > 0 ? clientOrderId : null,
     productId,
     stopOrderType: stopRaw == null || stopRaw === "" ? null : stopRaw,
+    stopPrice: Number.isFinite(stopPrice) && stopPrice! > 0 ? stopPrice : null,
+    stopTriggerMethod: typeof item.stop_trigger_method === "string" ? item.stop_trigger_method : null,
     reduceOnly,
     side,
     size,
@@ -207,12 +217,20 @@ function strictOrder(row: unknown): RestingOrder | null {
 }
 
 /** A stop counts only while Delta says it is pending (waiting) or open, and it covers the short. */
-export function stopCoversPosition(order: RestingOrder, position: { productId: number; size: number }): boolean {
+export function stopCoversPosition(
+  order: RestingOrder,
+  position: { productId: number; size: number },
+  expected: { clientOrderId: string; stopPrice: number },
+): boolean {
   const live = order.state === "pending" || order.state === "open";
   return (
     live &&
     order.productId === position.productId &&
+    order.clientOrderId === expected.clientOrderId &&
     order.stopOrderType === "stop_loss_order" &&
+    order.stopTriggerMethod === "mark_price" &&
+    order.stopPrice != null &&
+    Math.abs(order.stopPrice - expected.stopPrice) <= Math.max(1e-8, expected.stopPrice * 1e-8) &&
     order.reduceOnly &&
     order.side === "buy" &&
     order.size + 1e-9 >= Math.abs(position.size)
@@ -227,6 +245,7 @@ export function reconcile(input: {
   positions: ExchangePosition[];
   orders: RestingOrder[];
   entryClientId: string | null;
+  expectedStop: { clientOrderId: string; stopPrice: number } | null;
 }): ReconcileAction {
   const open = input.positions.filter((position) => position.size !== 0);
   if (open.length > 1) {
@@ -240,7 +259,8 @@ export function reconcile(input: {
     if (position.marginMode !== "isolated") {
       return { action: "halt-position", reason: "Open position is not isolated margin. Account margin mode is not changed." };
     }
-    const covered = input.orders.some((order) => stopCoversPosition(order, position));
+    const covered = input.expectedStop != null &&
+      input.orders.some((order) => stopCoversPosition(order, position, input.expectedStop!));
     return covered ? { action: "protected", position } : { action: "needs-stop", position };
   }
   if (input.entryClientId && input.orders.some((order) => order.clientOrderId === input.entryClientId)) {
