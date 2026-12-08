@@ -352,7 +352,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
         }
         refreshed.push({ ...knownPosition, size, entryPrice: entry, markPrice: mark });
       } catch {
-        return unknownBook(`Real-time position or mark-price read failed for ${knownPosition.symbol}. No order was sent.`);
+        return unknownBook(`Real-time position or mark-price read failed for ${symbol}. No order was sent.`);
       }
     }
     positions = refreshed;
