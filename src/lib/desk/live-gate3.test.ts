@@ -34,7 +34,8 @@ import {
 
 const DB_NAME = "shortline_gate3";
 const OLD_LEASE = "2020-01-01T00:00:00.000Z";
-const NONE: LeaseExpectation = { required: false, testOnly: true };
+const HARNESS_OWNER = "gate3-harness";
+const HARNESS_EPOCH = 1;
 const MARKER = "SHORTLINE_GATE3_OWNED";
 
 type OwnedCluster = {
@@ -220,6 +221,30 @@ async function createGateDatabase(adminUrl: string): Promise<void> {
   }
 }
 
+/**
+ * Creates the database and migrates it. Any failure after the cluster is
+ * already running stops and deletes only that cluster.
+ */
+async function openOwnedDatabase(
+  cluster: OwnedCluster,
+  steps?: {
+    create?: (adminUrl: string) => Promise<void>;
+    migrate?: (target: Pool) => Promise<void>;
+  },
+): Promise<Pool> {
+  let opened: Pool | null = null;
+  try {
+    await (steps?.create ?? createGateDatabase)(cluster.adminUrl);
+    opened = new Pool({ connectionString: cluster.databaseUrl, max: 4, connectionTimeoutMillis: 4000 });
+    await (steps?.migrate ?? applyMigrations)(opened);
+    return opened;
+  } catch (error) {
+    await opened?.end().catch(() => undefined);
+    stopOwnedCluster(cluster);
+    throw error;
+  }
+}
+
 function clientSql(client: PoolClient): Sql {
   const run = async (text: string, params: unknown[] = []) => {
     const result = await client.query(text, params);
@@ -346,12 +371,16 @@ async function readLease(): Promise<{ owner: string | null; epoch: number; until
 }
 
 function owned(owner: string, epoch: number): LeaseExpectation {
-  return { required: true, owner, epoch, ttlMs: 60_000 };
+  return { owner, epoch, ttlMs: 60_000 };
+}
+
+function harnessLease(): LeaseExpectation {
+  return owned(HARNESS_OWNER, HARNESS_EPOCH);
 }
 
 async function commit(
   transition: TrialTransition,
-  lease: LeaseExpectation = NONE,
+  lease: LeaseExpectation = harnessLease(),
   hooks?: TransitionHooks,
 ): Promise<TrialRow> {
   return commitTrialTransition(transition, lease, hooks, sql);
@@ -362,17 +391,21 @@ before(async () => {
   if (fromEnv) {
     ownedCluster = null;
     pool = new Pool({ connectionString: fromEnv, max: 4, connectionTimeoutMillis: 4000 });
-  } else {
-    ownedCluster = await startOwnedCluster();
-    await createGateDatabase(ownedCluster.adminUrl);
-    pool = new Pool({ connectionString: ownedCluster.databaseUrl, max: 4, connectionTimeoutMillis: 4000 });
+    sql = poolSql(pool);
+    try {
+      await applyMigrations(pool);
+    } catch (error) {
+      await pool.end().catch(() => undefined);
+      throw error;
+    }
+    return;
   }
-  sql = poolSql(pool);
+  const started = await startOwnedCluster();
+  ownedCluster = started;
   try {
-    await applyMigrations(pool);
+    pool = await openOwnedDatabase(started);
+    sql = poolSql(pool);
   } catch (error) {
-    await pool.end().catch(() => undefined);
-    if (ownedCluster) stopOwnedCluster(ownedCluster);
     ownedCluster = null;
     throw error;
   }
@@ -390,6 +423,7 @@ after(async () => {
 beforeEach(async () => {
   await pool.query("delete from live_trial where id = 'current'");
   await pool.query("delete from desk_runtime where id = 'primary'");
+  await seedLease(HARNESS_OWNER, HARNESS_EPOCH);
 });
 
 test("two concurrent arms on different connections commit one trial", async () => {
@@ -427,7 +461,7 @@ test("an arm already inside a transaction cannot clear a kill committed by the o
       next: row({ armedAt: killAt, expiresAt: killAt + 60 * 60 * 1000, armedAvailableInr: 500, armedTotalInr: 700 }),
       now: killAt,
     },
-    NONE,
+    harnessLease(),
     {
       beforeLock: async () => {
         entered.resolve();
@@ -459,7 +493,7 @@ test("an arm already inside a transaction cannot clear a release committed by th
       next: row({ armedAt: releaseAt, expiresAt: releaseAt + 60 * 60 * 1000, armedAvailableInr: 500, armedTotalInr: 700 }),
       now: releaseAt,
     },
-    NONE,
+    harnessLease(),
     {
       beforeLock: async () => {
         entered.resolve();
@@ -483,7 +517,7 @@ test("a return already inside a transaction cannot clear a newer kill", async ()
   const killAt = Date.parse("2026-12-08T12:30:00.000Z");
   const entered = defer();
   const hold = defer();
-  const returning = commit({ kind: "paper", expected: seeded, at: killAt + 1000 }, NONE, {
+  const returning = commit({ kind: "paper", expected: seeded, at: killAt + 1000 }, harnessLease(), {
     beforeLock: async () => {
       entered.resolve();
       await hold.promise;
@@ -504,7 +538,7 @@ test("a kill already inside a transaction cannot clear a newer release", async (
   const releaseAt = Date.parse("2026-12-08T12:40:00.000Z");
   const entered = defer();
   const hold = defer();
-  const killing = commit({ kind: "kill", expected: seeded, at: releaseAt + 1000 }, NONE, {
+  const killing = commit({ kind: "kill", expected: seeded, at: releaseAt + 1000 }, harnessLease(), {
     beforeLock: async () => {
       entered.resolve();
       await hold.promise;
@@ -892,20 +926,27 @@ test("production arm, kill, and return fail closed without an owner, an epoch, o
   });
 });
 
-test("a lease-free transition without the test marker does not write", async () => {
+test("a transition without a usable owner, epoch, or ttl does not write", async () => {
   const seeded = await seedTrial(row({ killedAt: Date.parse("2026-12-08T12:00:00.000Z") }));
   if (!seeded) throw new Error("seed missing");
   await seedLease("worker-a", 4);
   const before = await readLease();
-  await assert.rejects(
-    commitTrialTransition(
-      { kind: "kill", expected: seeded, at: Date.parse("2026-12-08T12:01:00.000Z") },
-      { required: false } as unknown as LeaseExpectation,
-      undefined,
-      sql,
-    ),
-    /Worker lease was lost/,
-  );
+  const at = Date.parse("2026-12-08T12:01:00.000Z");
+  const bad: LeaseExpectation[] = [
+    { owner: "", epoch: 4, ttlMs: 60_000 },
+    { owner: "   ", epoch: 4, ttlMs: 60_000 },
+    { owner: "worker-a", epoch: 1.5, ttlMs: 60_000 },
+    { owner: "worker-a", epoch: -1, ttlMs: 60_000 },
+    { owner: "worker-a", epoch: 4, ttlMs: 0 },
+    { owner: "worker-a", epoch: 4, ttlMs: Number.NaN },
+    { owner: "worker-a", epoch: 4, ttlMs: Number.POSITIVE_INFINITY },
+  ];
+  for (const lease of bad) {
+    await assert.rejects(
+      commitTrialTransition({ kind: "kill", expected: seeded, at }, lease, undefined, sql),
+      /Worker lease was lost/,
+    );
+  }
   assert.equal((await loadTrial(sql))?.killedAt, seeded.killedAt);
   const afterLease = await readLease();
   assert.equal(afterLease.owner, before.owner);
@@ -1010,6 +1051,115 @@ test("a database release whose token write fails does not authorize an entry or 
   });
 });
 
+test("a kill whose token write fails keeps the latch and does not clear the saved short", async () => {
+  await withControlEnv(async () => {
+    const now = Date.parse("2026-12-08T17:30:00.000Z");
+    process.env.SHORTLINE_LEASE_OWNER = "worker-a";
+    noteLeaseEpoch(4);
+    await seedLease("worker-a", 4);
+    const seeded = await seedTrial(row({ armedAt: now - 60_000, expiresAt: now + 3_600_000 }));
+    if (!seeded) throw new Error("seed missing");
+    const dir = mkdtempSync(path.join(tmpdir(), "shortline-kill-"));
+    chmodSync(dir, 0o700);
+    process.env.SHORTLINE_STATE_DIR = dir;
+    const inflight = {
+      role: "entry" as const,
+      clientOrderId: "slentry-open",
+      trialId: "current",
+      productId: 27,
+      productSymbol: "BTCUSD",
+      attempt: 0,
+      sentAt: now - 40_000,
+      shortGeneration: 1,
+      stopPriceUsd: 110,
+    };
+    const saved: ManagementToken = {
+      schemaVersion: 1,
+      trialId: "current",
+      armedAt: seeded.armedAt,
+      expiresAt: seeded.expiresAt,
+      killedAt: null,
+      releasedAt: null,
+      armedAvailableInr: seeded.armedAvailableInr,
+      armedTotalInr: seeded.armedTotalInr,
+      lastSuccessfulDbReadAt: now - 60_000,
+      leaseOwner: "worker-a",
+      leaseEpoch: 4,
+      productId: 27,
+      productSymbol: "BTCUSD",
+      shortGeneration: 1,
+      confirmedShortSize: -4,
+      confirmedAt: now - 50_000,
+      flatAt: null,
+      openedByClientOrderId: "slentry-open",
+      stopIntent: null,
+      inflight,
+      mode: "manage",
+    };
+    const acquired = await acquireManagementAuthority(dir);
+    if (!acquired.ok) throw new Error(acquired.reason);
+    let fetches = 0;
+    globalThis.fetch = async () => {
+      fetches += 1;
+      throw new Error("fetch was called");
+    };
+    try {
+      assert.equal(await writeManagementToken(dir, saved), true);
+      const seen: { token: ManagementToken | null } = { token: null };
+      await assert.rejects(
+        killLiveTrial(KILL_PHRASE, now, {
+          sql,
+          panel: quietPanel,
+          auditLive: async () => undefined,
+          writeManagementToken: async (_dir, token) => {
+            seen.token = token;
+            return false;
+          },
+        }),
+        /KILL LATCHED\. Management token was not updated/,
+      );
+      const stored = await loadTrial(sql);
+      assert.equal(stored?.killedAt, now);
+      assert.equal(stored?.releasedAt, null);
+      assert.equal(stored?.armedAt, seeded.armedAt);
+      const onDisk = await readManagementToken(dir);
+      assert.equal(onDisk?.killedAt, null);
+      assert.equal(onDisk?.releasedAt, null);
+      assert.equal(onDisk?.confirmedShortSize, -4);
+      assert.equal(onDisk?.flatAt, null);
+      assert.equal(onDisk?.inflight?.clientOrderId, "slentry-open");
+      assert.equal(onDisk?.inflight?.role, "entry");
+      assert.equal(seen.token?.killedAt, now);
+      assert.equal(seen.token?.confirmedShortSize, -4);
+      assert.equal(seen.token?.flatAt, null);
+      assert.equal(seen.token?.inflight?.clientOrderId, "slentry-open");
+      assert.equal(seen.token?.releasedAt, null);
+      const gate = assessTrial({
+        unlock: "I_UNDERSTAND_LIVE_RISK",
+        trial: stored,
+        now,
+        killed: stored?.killedAt != null,
+      });
+      assert.equal(gate.entriesAllowed, false);
+      assert.equal(gate.manageExchange, true);
+      assert.equal(gate.mode, "LIVE");
+      const synced = applyTrial(onDisk, stored ?? seeded, now, "worker-a", 4);
+      assert.equal(synced.killedAt, now);
+      assert.equal(synced.confirmedShortSize, -4);
+      assert.equal(synced.flatAt, null);
+      assert.equal(synced.inflight?.clientOrderId, "slentry-open");
+      assert.equal(fetches, 0);
+      assert.match(
+        peekDeskMonitor().phrase ?? "",
+        /KILL LATCHED\. Management token was not updated\. No order was sent\. The saved position was not cleared\./,
+      );
+    } finally {
+      await releaseManagementAuthority();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("cleanup stops only a cluster this file started", async () => {
   const alien = mkdtempSync(path.join(tmpdir(), "shortline-alien-"));
   writeFileSync(path.join(alien, "postmaster.pid"), "999999\n");
@@ -1049,4 +1199,41 @@ test("cleanup stops only a cluster this file started", async () => {
     await probe.end().catch(() => undefined);
     if (existsSync(extra.dataDir)) stopOwnedCluster(extra);
   }
+});
+
+test("database creation or migration failure still removes the cluster this file started", async () => {
+  if (process.env.SHORTLINE_GATE3_PG_URL?.trim()) {
+    assert.equal(ownedCluster, null);
+    return;
+  }
+  if (!ownedCluster) throw new Error("the harness did not record the cluster it started");
+  const primaryDir = ownedCluster.dataDir;
+  const created = await startOwnedCluster();
+  await assert.rejects(
+    openOwnedDatabase(created, {
+      create: async () => {
+        throw new Error("create failed");
+      },
+    }),
+    /create failed/,
+  );
+  assert.equal(existsSync(created.dataDir), false);
+  assert.equal(existsSync(created.socketDir), false);
+  assert.equal(await portOpen(created.port), false);
+
+  const migrated = await startOwnedCluster();
+  await assert.rejects(
+    openOwnedDatabase(migrated, {
+      migrate: async () => {
+        throw new Error("migration setup failed");
+      },
+    }),
+    /migration setup failed/,
+  );
+  assert.equal(existsSync(migrated.dataDir), false);
+  assert.equal(existsSync(migrated.socketDir), false);
+  assert.equal(await portOpen(migrated.port), false);
+  await pool.query("select 1");
+  assert.equal(existsSync(primaryDir), true);
+  assert.equal(existsSync(path.join(primaryDir, MARKER)), true);
 });

@@ -4,7 +4,7 @@ import { emptyRuntime, assessHealth, isOperationalReason } from "./health.ts";
 import { assessTrial, type TrialRow } from "./live/gate.ts";
 import { maybeRunLive } from "./live/pass.ts";
 import { auditLive, loadTrial } from "./live/persist.ts";
-import { liveFollowUp, RELEASE_TOKEN_UNSAVED, releaseLeftTokenBehind } from "./live/safety.ts";
+import { liveFollowUp, missingEpochBlocksLiveExchange, RELEASE_TOKEN_UNSAVED, releaseLeftTokenBehind } from "./live/safety.ts";
 import { freshAccount } from "./paper.ts";
 import { indexSpecs } from "./specs.ts";
 import { clearHaltFlag, loadBook, loadRuntime, loadSnapshot, saveCycle } from "./store.ts";
@@ -146,7 +146,14 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
       applyTrial(current, trial, now, process.env.SHORTLINE_LEASE_OWNER ?? null, currentLeaseEpoch() ?? 0),
     );
   }
-  if (trialLoaded && currentLeaseEpoch() != null && !(await renewAdminLease())) {
+  if (
+    missingEpochBlocksLiveExchange({
+      trialLoaded,
+      runExchange: follow.runExchange,
+      leaseEpoch: currentLeaseEpoch(),
+    }) ||
+    (trialLoaded && currentLeaseEpoch() != null && !(await renewAdminLease()))
+  ) {
     setDeskMonitor({
       databaseUnavailable: false,
       observeOnly: true,

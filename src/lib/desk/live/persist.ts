@@ -109,9 +109,11 @@ export async function saveTrial(trial: TrialRow): Promise<void> {
   );
 }
 
-export type LeaseExpectation =
-  | { required: false; testOnly: true }
-  | { required: true; owner: string; epoch: number; ttlMs: number };
+export type LeaseExpectation = {
+  owner: string;
+  epoch: number;
+  ttlMs: number;
+};
 
 export type TrialTransition =
   | { kind: "arm"; expected: TrialRow | null; next: TrialRow; now: number }
@@ -137,11 +139,24 @@ function activeUnreleased(row: TrialRow, now: number): boolean {
   return row.releasedAt == null && row.killedAt == null && now < row.expiresAt;
 }
 
+function leaseIsUsable(lease: LeaseExpectation | null | undefined): lease is LeaseExpectation {
+  if (!lease) return false;
+  return (
+    typeof lease.owner === "string" &&
+    lease.owner.trim().length > 0 &&
+    Number.isInteger(lease.epoch) &&
+    lease.epoch >= 0 &&
+    Number.isFinite(lease.ttlMs) &&
+    lease.ttlMs >= 1
+  );
+}
+
 /**
  * One transaction for ARM, KILL, and RETURN TO PAPER.
- * Locks the runtime row, then the trial row. The lease owner and epoch are
- * checked here, and the lease extension is written here, so a failed check
- * rolls both back. The probe and exchange reads stay outside this function.
+ * Locks the runtime row, then the trial row. The lease owner, epoch, and a
+ * positive TTL are required. The lease extension is written here, so a failed
+ * check rolls both back. There is no lease-free argument. The probe and
+ * exchange reads stay outside this function.
  */
 export async function commitTrialTransition(
   transition: TrialTransition,
@@ -149,7 +164,7 @@ export async function commitTrialTransition(
   hooks?: TransitionHooks,
   sql?: Sql,
 ): Promise<TrialRow> {
-  if (!lease.required && lease.testOnly !== true) throw new Error(LEASE_LOST);
+  if (!leaseIsUsable(lease)) throw new Error(LEASE_LOST);
   const handle = sql ?? (await db());
   return handle.transaction(async (tx) => {
     if (hooks?.beforeLock) await hooks.beforeLock();
@@ -177,19 +192,17 @@ export async function commitTrialTransition(
     if (transition.kind === "arm" && locked && activeUnreleased(locked, transition.now)) {
       throw new Error("A trial is already armed.");
     }
-    if (lease.required) {
-      if (lockedRuntime.owner !== lease.owner || lockedRuntime.epoch !== lease.epoch) {
-        throw new Error(LEASE_LOST);
-      }
-      const renewed = await tx.query<{ lease_epoch: number | string }>(
-        `update desk_runtime
-         set lease_until = now() + ($3::int * interval '1 millisecond'), heartbeat_at = now()
-         where id = 'primary' and owner = $1 and lease_epoch = $2
-         returning lease_epoch`,
-        [lease.owner, lease.epoch, Math.floor(lease.ttlMs)],
-      );
-      if (renewed.length === 0) throw new Error(LEASE_LOST);
+    if (lockedRuntime.owner !== lease.owner || lockedRuntime.epoch !== lease.epoch) {
+      throw new Error(LEASE_LOST);
     }
+    const renewed = await tx.query<{ lease_epoch: number | string }>(
+      `update desk_runtime
+       set lease_until = now() + ($3::int * interval '1 millisecond'), heartbeat_at = now()
+       where id = 'primary' and owner = $1 and lease_epoch = $2
+       returning lease_epoch`,
+      [lease.owner, lease.epoch, Math.floor(lease.ttlMs)],
+    );
+    if (renewed.length === 0) throw new Error(LEASE_LOST);
     if (hooks?.afterLeaseWrite) await hooks.afterLeaseWrite();
     if (transition.kind === "arm") await writeArm(tx, transition.expected, transition.next);
     else if (transition.kind === "kill") await writeStamp(tx, "kill", transition.expected, transition.at);

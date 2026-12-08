@@ -500,8 +500,9 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
         alert: null,
         walletAvailableInr: availableInr,
         marginMode,
-        position,
+        position: null,
         positionSize: 0,
+        positionSymbol: null,
       });
     }
     return report({

@@ -230,7 +230,7 @@ function requireAdminLease(): LeaseExpectation {
     throw new Error("Worker lease was lost. Nothing was sent.");
   }
   const ttlMs = Math.max(resolveConfig(process.env).cycleIntervalMs * 3, 90_000);
-  return { required: true, owner, epoch, ttlMs };
+  return { owner, epoch, ttlMs };
 }
 
 /** Manual only. Process start loads a saved trial if one exists. It never creates one. */

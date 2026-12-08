@@ -69,6 +69,20 @@ export function liveFollowUp(input: {
   return { runExchange: true, blockNewEntries: input.signalFailed };
 }
 
+/**
+ * A loaded live trial with no in-memory lease epoch must not post.
+ * A null epoch is not ownership. A database outage is not this case:
+ * the trial row did not load, so the outage manager still runs.
+ * Paper mode does not run the exchange, so a missing epoch does not block it.
+ */
+export function missingEpochBlocksLiveExchange(input: {
+  trialLoaded: boolean;
+  runExchange: boolean;
+  leaseEpoch: number | null;
+}): boolean {
+  return input.trialLoaded && input.runExchange && input.leaseEpoch == null;
+}
+
 /** New entries need the gate, fresh market data, and a complete proposal. Management does not. */
 export function entryAllowed(input: {
   gateEntries: boolean;

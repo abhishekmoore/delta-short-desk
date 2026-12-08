@@ -15,6 +15,7 @@ import {
   coverLimitPrice,
   entryAllowed,
   liveFollowUp,
+  missingEpochBlocksLiveExchange,
   presentExecution,
   releaseToPaperDecision,
 } from "./live/safety.ts";
@@ -126,6 +127,46 @@ function trial(now: number, patch: Partial<TrialRow> = {}): TrialRow {
     ...patch,
   };
 }
+
+test("a missing lease epoch blocks a loaded live cycle and does not block a database outage", () => {
+  assert.equal(missingEpochBlocksLiveExchange({ trialLoaded: true, runExchange: true, leaseEpoch: null }), true);
+  assert.equal(missingEpochBlocksLiveExchange({ trialLoaded: true, runExchange: true, leaseEpoch: 4 }), false);
+  assert.equal(missingEpochBlocksLiveExchange({ trialLoaded: false, runExchange: false, leaseEpoch: null }), false);
+  assert.equal(missingEpochBlocksLiveExchange({ trialLoaded: true, runExchange: false, leaseEpoch: null }), false);
+});
+
+test("a confirmed flatten does not report the old short as still open", async () => {
+  let reads = 0;
+  const book = scripted((call) => {
+    if (call.path === "/v2/positions/margined") return ok([shortRow]);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
+    if (call.path === "/v2/positions") {
+      reads += 1;
+      return ok(
+        reads === 1
+          ? { size: -4, product_id: 27, product_symbol: "BTCUSD", entry_price: "100", mark_price: "101" }
+          : { size: 0, product_id: 27, product_symbol: "BTCUSD" },
+      );
+    }
+    if (call.method === "POST") return ok({ id: 9 });
+    return undefined;
+  });
+  const closed = await runLiveSession(
+    book.exchange,
+    intent({
+      entriesAllowed: false,
+      stopUsd: null,
+      heldStopUsd: null,
+      heldSymbol: null,
+      symbol: "BTCUSD",
+    }),
+  );
+  assert.equal(closed.status, "flattened");
+  assert.equal(closed.positionSize, 0);
+  assert.equal(closed.position, null);
+  assert.equal(closed.positionConfirmed, true);
+  assert.equal(book.calls.filter((call) => call.method === "POST" && call.body?.time_in_force === "ioc").length, 1);
+});
 
 test("cover limits step wider and never become a market order", () => {
   const first = coverLimitPrice({ attempt: 1, entryUsd: 100, stopUsd: 110, markUsd: null, slippageBps: 5 });
