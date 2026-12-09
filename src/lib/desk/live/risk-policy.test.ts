@@ -84,6 +84,7 @@ test("consecutive losses count newest-first deltas and fail closed on a null amo
 
 test("the live execution path has no hardcoded 500 loss threshold", () => {
   const files = [
+    "src/lib/desk/live/accounting.ts",
     "src/lib/desk/live/size.ts",
     "src/lib/desk/live/session.ts",
     "src/lib/desk/live/pass.ts",

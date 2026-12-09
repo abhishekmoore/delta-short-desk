@@ -6,10 +6,12 @@ export type ExchangePosition = {
   entryPrice: number | null;
   markPrice: number | null;
   contractValue: number | null;
-  /** Raw exchange fields. The schema does not state a unit, so the loss gate does not read these. */
-  realizedPnl: number;
-  unrealizedPnl: number;
-  realizedFunding: number;
+  /** Null when the exchange omitted the field or it was not a finite number. Never coerced to zero. */
+  realizedPnl: number | null;
+  unrealizedPnl: number | null;
+  realizedFunding: number | null;
+  quotingAsset: string | null;
+  settlingAsset: string | null;
 };
 
 export type RestingOrder = {
@@ -50,9 +52,11 @@ export function parsePosition(row: unknown): ExchangePosition | null {
     entryPrice: Number.isFinite(Number(item.entry_price)) ? Number(item.entry_price) : null,
     markPrice: Number.isFinite(Number(item.mark_price)) ? Number(item.mark_price) : null,
     contractValue: contractValueOf(item),
-    realizedPnl: Number(item.realized_pnl ?? 0) || 0,
-    unrealizedPnl: Number(item.unrealized_pnl ?? 0) || 0,
-    realizedFunding: Number(item.realized_funding ?? 0) || 0,
+    realizedPnl: unlabeledNumber(item.realized_pnl),
+    unrealizedPnl: unlabeledNumber(item.unrealized_pnl),
+    realizedFunding: unlabeledNumber(item.realized_funding),
+    quotingAsset: nestedAsset(item, "quoting_asset"),
+    settlingAsset: nestedAsset(item, "settling_asset"),
   };
 }
 
@@ -105,6 +109,22 @@ function knownPositionRow(
   const position = parsePosition(row);
   if (!position) return { ok: false };
   return { ok: true, size: position.size, position };
+}
+
+function unlabeledNumber(value: unknown): number | null {
+  if (value == null || value === "") return null;
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function nestedAsset(item: Record<string, unknown>, key: "quoting_asset" | "settling_asset"): string | null {
+  const product = item.product;
+  const source = product && typeof product === "object" ? (product as Record<string, unknown>)[key] : item[key];
+  if (!source || typeof source !== "object") return null;
+  const symbol = (source as { symbol?: unknown }).symbol;
+  if (typeof symbol !== "string" || symbol.trim() === "") return null;
+  return symbol.trim().toUpperCase();
 }
 
 function contractValueOf(item: Record<string, unknown>): number | null {

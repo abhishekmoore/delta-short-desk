@@ -1,11 +1,11 @@
 export const INDIA_API_ORIGIN = "https://api.india.delta.exchange";
 
 /**
- * Delta India public catalog checked 2026-12-07: 251 live perpetuals, all
- * vanilla, all settling and quoting USD. There was no INR-settled futures symbol.
- * INR is the wallet asset. A USD-only wallet row is the same balance shown at the
- * fixed platform rate of 85 INR per USD, not a BTC or ETH cross rate.
- * An INR-settled vanilla perpetual is also accepted if the exchange lists one later.
+ * Delta India public product BTCUSD, read 2026-12-09 with no API key:
+ * perpetual_futures, vanilla, quoting USD, settling USD, contract_value 0.001.
+ * The swagger file has no USDINR endpoint. Live mark PnL uses the operator
+ * rate only when the contract currency is USD, and it does not use 85.
+ * An INR-settled vanilla perpetual is accepted without that conversion.
  */
 export function liveProductAllowed(input: {
   apiBase: string;

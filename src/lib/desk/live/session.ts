@@ -12,9 +12,10 @@ import {
   type RestingOrder,
 } from "./reconcile.ts";
 import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
-import { liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
+import { liveLeverage, measureDailyLoss, sizeIsolatedShort } from "./size.ts";
 import { classifyLedger, parseTransactionPage, LOSS_GUARD_UNAVAILABLE, type LedgerRow } from "./ledger.ts";
-import { feeAndFundingUsable, positionPnlUsable, sizingLimits, type LiveRiskPolicy } from "./risk-policy.ts";
+import { inrMarkPnl } from "./accounting.ts";
+import { feeAndFundingUsable, sizingLimits, type LiveRiskPolicy } from "./risk-policy.ts";
 import { noteLossGuard } from "./guard-status.ts";
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
@@ -174,27 +175,34 @@ function openLoss(
   armedAvailableInr: number,
   inrPerUsd: number | null,
   alertFrac: number | null,
-  fallbackContractValue: (position: ExchangePosition) => number | null = () => null,
+  knownContract: (position: ExchangePosition) => { quotingAsset: string; settlingAsset: string } | null,
+  contractValueFor: (position: ExchangePosition) => number | null,
 ): { value: number | null; alert: string | null } {
   const open = positions.filter((position) => position.size !== 0);
   if (open.length === 0) return { value: 0, alert: null };
-  const unusedPositionPnl = positionPnlUsable();
   let sum = 0;
   for (const position of open) {
-    const pnl = vanillaOpenPnlInr({
+    const identified = knownContract(position);
+    const quotingAsset = position.quotingAsset ?? identified?.quotingAsset ?? null;
+    const settlingAsset = position.settlingAsset ?? identified?.settlingAsset ?? null;
+    const marked = inrMarkPnl({
       size: position.size,
-      contractValue: position.contractValue ?? fallbackContractValue(position),
-      entryUsd: position.entryPrice,
-      markUsd: position.markPrice,
+      contractValue: position.contractValue ?? contractValueFor(position),
+      entry: position.entryPrice,
+      mark: position.markPrice,
+      quotingAsset,
+      settlingAsset,
       inrPerUsd,
+      positionRealizedPnl: position.realizedPnl,
+      positionUnrealizedPnl: position.unrealizedPnl,
     });
-    if (pnl == null) {
+    if (marked.inr == null) {
       return {
         value: null,
-        alert: `UNMEASURED: open short is missing mark, contract value, or an INR rate. ${unusedPositionPnl.reason} No new entry.`,
+        alert: marked.reason ?? "UNMEASURED: open mark PnL is unavailable. Position pnl fields were not added. No new entry.",
       };
     }
-    sum += pnl;
+    sum += marked.inr;
   }
   const drawdown = Math.max(0, -sum);
   if (
@@ -472,6 +480,12 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     intent.armedAvailableInr,
     policy?.inrPerUsd ?? null,
     policy?.openMarkAlertFrac ?? null,
+    (position) => {
+      const quoting = intent.quotingAsset.trim().toUpperCase();
+      const settling = intent.settlingAsset.trim().toUpperCase();
+      if (position.symbol !== intent.symbol || (quoting !== "USD" && quoting !== "INR") || quoting !== settling) return null;
+      return { quotingAsset: quoting, settlingAsset: settling };
+    },
     (position) =>
       intent.productId === position.productId && intent.symbol === position.symbol &&
       intent.contractValue != null && intent.contractValue > 0
@@ -1152,9 +1166,11 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       entryPrice: exposure.entry ?? intent.entryUsd,
       markPrice: exposure.mark,
       contractValue: intent.contractValue,
-      realizedPnl: 0,
-      unrealizedPnl: 0,
-      realizedFunding: 0,
+      realizedPnl: null,
+      unrealizedPnl: null,
+      realizedFunding: null,
+      quotingAsset: null,
+      settlingAsset: null,
     };
     if (exposure.size > 0) {
       return report({
@@ -1271,9 +1287,11 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     entryPrice: exposure.entry ?? intent.entryUsd,
     markPrice: exposure.mark,
     contractValue: intent.contractValue,
-    realizedPnl: 0,
-    unrealizedPnl: 0,
-    realizedFunding: 0,
+    realizedPnl: null,
+    unrealizedPnl: null,
+    realizedFunding: null,
+    quotingAsset: intent.quotingAsset || null,
+    settlingAsset: intent.settlingAsset || null,
   };
   const outcome = await ensureStop(filled, intent.stopUsd);
   const protectedReport = await finishProtection(filled, outcome, "protected", {
