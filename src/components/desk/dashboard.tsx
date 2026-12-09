@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { armLiveTrial, clearDeskHalt, killLiveTrial, readDeskState, readLiveAccount, readLivePanel, returnToPaper, runDeskCycle } from "@/lib/desk/server";
 import type { LivePanel } from "@/lib/desk/live/control";
+import type { ProbeReport } from "@/lib/desk/live/probe";
 import type { DeskView, PaperPosition } from "@/lib/desk/types";
 
 function inr(n: number | null | undefined): string {
@@ -56,6 +57,7 @@ export function DeskDashboard({
   const [pending, setPending] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [accountNote, setAccountNote] = useState<string | null>(null);
+  const [accountProbe, setAccountProbe] = useState<ProbeReport | null>(null);
 
   useEffect(() => {
     let stop = false;
@@ -85,6 +87,24 @@ export function DeskDashboard({
     };
   }, []);
 
+  useEffect(() => {
+    let stop = false;
+    const refreshAccount = async () => {
+      try {
+        const probe = await readLiveAccount();
+        if (!stop) setAccountProbe(probe);
+      } catch {
+        if (!stop) setAccountProbe(null);
+      }
+    };
+    void refreshAccount();
+    const id = window.setInterval(() => void refreshAccount(), 60_000);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
   const sentiment = view.sentiment?.sentiment ?? "WAITING";
 
   return (
@@ -96,7 +116,7 @@ export function DeskDashboard({
           <p className="mt-1 max-w-xl text-sm text-muted">
             {live?.mode === "LIVE"
               ? "LIVE trial. One isolated short. Margin is 5% of available INR. USD contract value uses the fixed ₹85 rate. A fill is protected only after Delta shows the stop."
-              : "Seven agents share one paper book. This page does not run a second worker. Live orders stay off until you arm a 60-minute trial."}
+              : "Seven-agent analysis uses Delta's public market feed. Account balances and positions are read separately from your authenticated Delta India account. Live orders remain gated."}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -181,7 +201,9 @@ export function DeskDashboard({
             : "Arming only reads the account. It does not place an order and it does not change margin mode. One process, npm run dev, is the cycle executor."}
         </p>
         <div className="mt-3 grid gap-2 text-sm sm:grid-cols-4">
-          <Stat label="Available INR" value={inr(live?.walletAvailableInr)} hint="Futures wallet, not spot" />
+          <Stat label="Delta available" value={inr(accountProbe?.walletAvailableInr)} hint={accountProbe?.walletUnitNote ?? "Authenticated futures wallet · live read"} />
+          <Stat label="Delta wallet total" value={inr(accountProbe?.walletTotalInr)} hint="Exchange wallet balance; not paper equity" />
+          <Stat label="Available at last trial pass" value={inr(live?.walletAvailableInr)} hint="Captured from authenticated live execution read" />
           <Stat label="Margin" value={inr(live?.marginInr)} hint="Locked collateral, not the loss" />
           <Stat label="Planned loss" value={inr(live?.plannedLossInr)} hint="Stop gap plus fees and funding" />
           <Stat label="Notional" value={inr(live?.notionalInr)} hint={live?.leverage ? `${live.leverage}x cap 2` : "Leverage"} />
@@ -251,6 +273,7 @@ export function DeskDashboard({
               setPending(true);
               void readLiveAccount()
                 .then((probe) => {
+                  setAccountProbe(probe);
                   setAccountNote(
                     `${probe.host}. ${probe.suitable ? "Suitable" : "Not suitable"}. ${probe.reason} Wallet user ${probe.walletUserId ?? "unread"}. Trading-preferences identity ${probe.identityVerified ? "verified" : "unverified"}. Margin source ${probe.marginModeSource ?? "unverified"}. Sub-accounts returned ${probe.marginAccounts.length}: ${probe.marginAccounts.map((account) => `id=${account.id ?? "unread"}, sub=${account.isSubAccount ?? "unread"}, margin=${account.marginMode ?? "unread"}, walletMatch=${account.matchesWalletUserId}`).join(" | ") || "none"}. Mode ${probe.marginMode ?? "unread"}. Positions ${probe.positionCount}. Orders ${probe.orderCount}. Leverage ${probe.leverage ?? "unread"}. Product ${probe.product?.symbol ?? "none"} ${probe.product?.settlingAsset ?? "—"}/${probe.product?.quotingAsset ?? "—"} ${probe.product?.contractValue ?? ""}.`.trim(),
                   );
@@ -267,22 +290,25 @@ export function DeskDashboard({
       </section>
 
       <section className="mt-5 grid gap-3 sm:grid-cols-4">
-        <Stat label="Equity" value={money(view.account.equity)} hint={`Cash ${money(view.account.cash)}`} />
         <Stat
-          label="Open P&L"
-          value={money(view.account.unrealizedPnl)}
-          hint={`Realised ${money(view.account.realizedPnl)}`}
-          valueClass={tone(view.account.unrealizedPnl)}
+          label="Account equity"
+          value="Not reported"
+          hint="No verified exchange-equity calculation is currently exposed. Paper equity is deliberately hidden."
         />
         <Stat
-          label="Sentiment"
+          label="Market sentiment"
           value={sentiment.replace("_", " ")}
-          hint={view.sentiment ? `Confidence ${view.sentiment.confidence}` : "Waiting for the first read"}
+          hint={view.sentiment ? `Confidence ${view.sentiment.confidence} · Delta ticker universe` : "Waiting for live ticker read"}
         />
         <Stat
-          label="Universe"
+          label="Live contracts"
           value={String(view.health.universe)}
-          hint={`${view.health.excluded} excluded · margin ${money(view.account.marginUsed)}`}
+          hint={`${view.health.excluded} excluded by liquidity, spread, freshness or contract checks`}
+        />
+        <Stat
+          label="Ticker age"
+          value={view.health.dataAgeMs == null ? "Unavailable" : `${Math.round(view.health.dataAgeMs / 1000)}s`}
+          hint={view.health.dataAgeMs == null ? "No verified live ticker timestamp" : "Oldest accepted discovery quote"}
         />
       </section>
 
@@ -420,7 +446,7 @@ export function DeskDashboard({
       </section>
 
       <section className="mt-4">
-        <Panel title="Open shorts" hint={view.workflows.management.summary}>
+        <Panel title="Paper simulation positions" hint={view.workflows.management.summary}>
           {view.positions.length === 0 ? (
             <p className="text-sm text-muted">Flat. Discovery still runs.</p>
           ) : (
@@ -472,7 +498,7 @@ export function DeskDashboard({
             </ul>
           )}
         </Panel>
-        <Panel title="Closed paper trades" hint={`${view.closed.length} shown`}>
+        <Panel title="Closed paper simulation trades" hint={`${view.closed.length} shown`}>
           {view.closed.length === 0 ? (
             <p className="text-sm text-muted">No completed short yet.</p>
           ) : (
@@ -514,7 +540,9 @@ export function DeskDashboard({
               Worker {view.health.worker?.cycleStatus ?? "—"}
               {view.health.entriesBlocked ? " · new entries blocked" : ""}
             </li>
-            <li>Drawdown {(view.account.drawdownPct * 100).toFixed(1)}% · fees {money(view.account.feesPaid)}</li>
+            <li>Paper ledger: isolated from the authenticated Delta account; never use its equity for live sizing.</li>
+            <li>Live wallet read: {accountProbe ? (accountProbe.suitable ? "account checks suitable" : "read completed; account not suitable") : "unavailable"}</li>
+            <li>Live market source: {view.source} · snapshot {view.generatedAt}</li>
             <li>Data age {view.health.dataAgeMs == null ? "—" : `${Math.round(view.health.dataAgeMs / 1000)}s`}</li>
             <li>{view.generatedAt}</li>
             {view.health.warnings.slice(0, 3).map((warning) => (
