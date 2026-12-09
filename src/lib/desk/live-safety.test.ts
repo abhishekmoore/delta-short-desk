@@ -51,6 +51,8 @@ function pendingStop(size: number, productIdOrPatch: number | Record<string, unk
     stop_order_type: "stop_loss_order",
     stop_price: "11",
     stop_trigger_method: "mark_price",
+    order_type: "limit_order",
+    limit_price: "11.0055",
     reduce_only: "true",
     side: "buy",
     size,
@@ -1358,16 +1360,43 @@ test("a failed or fill-shaped take-profit is not treated as an exit", async () =
         stopOrderType: "take_profit_order",
         stopPrice: 9,
         stopTriggerMethod: "mark_price",
+        orderType: "limit_order",
+        limitPrice: 9.0045,
         reduceOnly: true,
         side: "buy",
         size: 4,
         state: "open",
       },
       { productId: 27, size: -4 },
-      { clientOrderId: "target", stopPrice: 11 },
+      { clientOrderId: "target", stopPrice: 11, limitPrice: 11.0055 },
     ),
     false,
   );
+});
+
+test("stop coverage requires the exact live reduce-only stop-limit order and full size", () => {
+  const position = { productId: 27, size: -4 };
+  const expected = { clientOrderId: stableStopClientId("current", 27, 1), stopPrice: 11, limitPrice: 11.0055 };
+  const base = {
+    id: 1,
+    clientOrderId: expected.clientOrderId,
+    productId: 27,
+    stopOrderType: "stop_loss_order",
+    stopPrice: 11,
+    stopTriggerMethod: "mark_price",
+    orderType: "limit_order",
+    limitPrice: 11.0055,
+    reduceOnly: true,
+    side: "buy",
+    size: 4,
+    state: "pending",
+  };
+  assert.equal(stopCoversPosition(base, position, expected), true);
+  assert.equal(stopCoversPosition({ ...base, orderType: "market_order" }, position, expected), false);
+  assert.equal(stopCoversPosition({ ...base, limitPrice: 11.01 }, position, expected), false);
+  assert.equal(stopCoversPosition({ ...base, size: 3 }, position, expected), false);
+  assert.equal(stopCoversPosition({ ...base, reduceOnly: false }, position, expected), false);
+  assert.equal(stopCoversPosition({ ...base, state: "cancelled" }, position, expected), false);
 });
 
 test("a trial loss at the armed INR limit flattens only after the position read is flat", async () => {
