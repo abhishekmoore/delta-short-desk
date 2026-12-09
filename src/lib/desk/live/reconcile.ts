@@ -19,6 +19,8 @@ export type RestingOrder = {
   stopOrderType: string | null;
   stopPrice: number | null;
   stopTriggerMethod: string | null;
+  orderType: string | null;
+  limitPrice: number | null;
   reduceOnly: boolean;
   side: string;
   size: number;
@@ -196,6 +198,8 @@ function strictOrder(row: unknown): RestingOrder | null {
   const stopPrice = item.stop_price == null ? null : Number(item.stop_price);
   if (stopRaw === "stop_loss_order" && (!Number.isFinite(stopPrice) || !(stopPrice! > 0))) return null;
   if (stopRaw === "stop_loss_order" && item.stop_trigger_method !== "mark_price") return null;
+  if (stopRaw === "stop_loss_order" && item.order_type !== "limit_order") return null;
+  if (stopRaw === "stop_loss_order" && !(Number.isFinite(Number(item.limit_price)) && Number(item.limit_price) > 0)) return null;
   if (stopRaw !== "stop_loss_order" && stopPrice != null && (!Number.isFinite(stopPrice) || !(stopPrice > 0))) return null;
   const id = item.id == null ? null : Number(item.id);
   if (item.id != null && !Number.isFinite(id)) return null;
@@ -209,6 +213,8 @@ function strictOrder(row: unknown): RestingOrder | null {
     stopOrderType: stopRaw == null || stopRaw === "" ? null : stopRaw,
     stopPrice: Number.isFinite(stopPrice) && stopPrice! > 0 ? stopPrice : null,
     stopTriggerMethod: typeof item.stop_trigger_method === "string" ? item.stop_trigger_method : null,
+    orderType: typeof item.order_type === "string" ? item.order_type : null,
+    limitPrice: Number.isFinite(Number(item.limit_price)) && Number(item.limit_price) > 0 ? Number(item.limit_price) : null,
     reduceOnly,
     side,
     size,
@@ -220,7 +226,7 @@ function strictOrder(row: unknown): RestingOrder | null {
 export function stopCoversPosition(
   order: RestingOrder,
   position: { productId: number; size: number },
-  expected: { clientOrderId: string; stopPrice: number },
+  expected: { clientOrderId: string; stopPrice: number; limitPrice: number },
 ): boolean {
   const live = order.state === "pending" || order.state === "open";
   return (
@@ -229,6 +235,9 @@ export function stopCoversPosition(
     order.clientOrderId === expected.clientOrderId &&
     order.stopOrderType === "stop_loss_order" &&
     order.stopTriggerMethod === "mark_price" &&
+    order.orderType === "limit_order" &&
+    order.limitPrice != null &&
+    Math.abs(order.limitPrice - expected.limitPrice) <= Math.max(1e-8, expected.limitPrice * 1e-8) &&
     order.stopPrice != null &&
     Math.abs(order.stopPrice - expected.stopPrice) <= Math.max(1e-8, expected.stopPrice * 1e-8) &&
     order.reduceOnly &&
