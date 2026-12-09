@@ -273,6 +273,7 @@ export function DeskDashboard({
               setPending(true);
               void readLiveAccount()
                 .then((probe) => {
+                  setAccountProbe(probe);
                   setAccountNote(
                     `${probe.host}. ${probe.suitable ? "Suitable" : "Not suitable"}. ${probe.reason} Wallet user ${probe.walletUserId ?? "unread"}. Trading-preferences identity ${probe.identityVerified ? "verified" : "unverified"}. Margin source ${probe.marginModeSource ?? "unverified"}. Sub-accounts returned ${probe.marginAccounts.length}: ${probe.marginAccounts.map((account) => `id=${account.id ?? "unread"}, sub=${account.isSubAccount ?? "unread"}, margin=${account.marginMode ?? "unread"}, walletMatch=${account.matchesWalletUserId}`).join(" | ") || "none"}. Mode ${probe.marginMode ?? "unread"}. Positions ${probe.positionCount}. Orders ${probe.orderCount}. Leverage ${probe.leverage ?? "unread"}. Product ${probe.product?.symbol ?? "none"} ${probe.product?.settlingAsset ?? "—"}/${probe.product?.quotingAsset ?? "—"} ${probe.product?.contractValue ?? ""}.`.trim(),
                   );
