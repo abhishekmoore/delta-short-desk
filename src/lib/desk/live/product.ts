@@ -2,10 +2,15 @@ export const INDIA_API_ORIGIN = "https://api.india.delta.exchange";
 
 /**
  * Delta India public product BTCUSD, read 2026-12-09 with no API key:
- * perpetual_futures, vanilla, quoting USD, settling USD, contract_value 0.001.
- * The swagger file has no USDINR endpoint. Live mark PnL uses the operator
- * rate only when the contract currency is USD, and it does not use 85.
- * An INR-settled vanilla perpetual is accepted without that conversion.
+ * perpetual_futures, vanilla, quoting USD, settling USD, contract_value 0.001,
+ * description says settled and margined in US Dollar. contract_unit_currency
+ * BTC is the quantity unit, not the settlement asset.
+ * https://docs.delta.exchange/ still has a product table that says id 27 is
+ * margined and settled in INR. That contradiction is why position PnL is not
+ * read as USD or INR. Live mark PnL uses the operator rate only when both
+ * asset objects are USD, and it does not use 85. There is no USDINR endpoint
+ * in the swagger file. An INR/INR vanilla perpetual is accepted without that
+ * conversion. A symbol name is not a currency.
  */
 export function liveProductAllowed(input: {
   apiBase: string;
@@ -34,8 +39,8 @@ export function liveProductAllowed(input: {
   if (settling === "USD" && quoting === "USD") {
     return {
       ok: true,
-      note: "Verified Delta India exception: catalog perpetuals settle in USD. Margin is the INR futures wallet.",
+      note: "Catalog asset objects are USD/USD. Position PnL currency is not proven. The INR futures wallet is a separate row.",
     };
   }
-  return { ok: false, error: `Settlement ${settling || "unknown"} is not INR and is not the verified USD catalog.` };
+  return { ok: false, error: `Settlement ${settling || "unknown"} is not INR and is not the USD catalog.` };
 }

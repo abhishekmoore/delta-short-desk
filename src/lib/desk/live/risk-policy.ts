@@ -196,7 +196,8 @@ export function sizingLimits(policy: LiveRiskPolicy): SizingLimits {
 
 /**
  * Position realized_pnl and unrealized_pnl do not name a currency in the India swagger.
- * They are never added, and they are not treated as zero.
+ * The public product object and the docs product table disagree on USD versus INR.
+ * These fields are never added, and they are not treated as zero.
  */
 export function positionPnlUsable(): { usable: false; reason: string } {
   return {

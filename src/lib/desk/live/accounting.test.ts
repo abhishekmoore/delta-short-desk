@@ -58,6 +58,8 @@ test("INR settlement is not converted and an unknown or USD contract without a r
   assert.equal(contractCurrency("usd", "USD"), "USD");
   assert.equal(contractCurrency("INR", "INR"), "INR");
   assert.equal(contractCurrency("USD", "INR"), null);
+  assert.equal(contractCurrency("BTCUSD", "BTCUSD"), null);
+  assert.equal(contractCurrency("USD", "BTC"), null);
   assert.equal(contractCurrency("", "USD"), null);
   const inr = inrMarkPnl({
     size: -2,

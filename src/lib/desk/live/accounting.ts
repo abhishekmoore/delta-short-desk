@@ -1,22 +1,33 @@
 /**
  * INR exposure for Delta Exchange India.
  *
- * Public sources re-read 2026-12-09. No authenticated order was sent.
- * - Swagger host api.india.delta.exchange, base /v2.
+ * Public sources re-read 2026-12-09. No authenticated wallet, position, or
+ * order was read. No testnet order was sent.
+ * - Swagger https://docs.delta.exchange/api/swagger_v2.json
+ *   host api.india.delta.exchange, base /v2.
  *   Wallet.asset_symbol is a string. Wallet.balance is "Total wallet balance"
  *   and does not say it includes unrealized PnL.
  *   Transaction.amount is a signed credit/debit. Transaction.asset_symbol is
- *   typed as integer in that file, which contradicts the wallet field, so a
- *   non-string symbol is not a currency.
- *   Position.realized_pnl is "Net realized pnl since the position was opened".
- *   Position.unrealized_pnl is "Unrealized pnl on the open position, marked to
- *   the current mark price". realized_funding, realized_cashflow,
- *   unrealized_cashflow, and realized_holding_cost are also unlabeled.
- *   None of those descriptions name INR or USD.
- * - GET /v2/products/BTCUSD on that host, same day, no API key:
- *   contract_type perpetual_futures, notional_type vanilla,
- *   quoting_asset USD, settling_asset USD, contract_value 0.001.
+ *   typed as integer in that file and in the HTML docs Transaction table.
+ *   A non-string symbol is not a currency.
+ *   Position.realized_pnl, unrealized_pnl, realized_funding, realized_cashflow,
+ *   unrealized_cashflow, and realized_holding_cost do not name INR or USD.
+ * - GET https://api.india.delta.exchange/v2/products/BTCUSD, no API key:
+ *   id 27, perpetual_futures, vanilla, contract_value 0.001,
+ *   description "Bitcoin Perpetual futures, quoted, settled & margined in US Dollar",
+ *   quoting_asset id 14 symbol USD, settling_asset id 14 symbol USD.
+ *   contract_unit_currency is BTC. That is the quantity unit, not settlement.
+ *   ETHUSD id 3136 has the same USD/USD asset objects.
+ *   All 252 live perpetuals on GET /v2/products that day were USD/USD vanilla.
  *   The swagger file has no USDINR or live FX endpoint.
+ * - https://docs.delta.exchange/ contradicts itself on the same page.
+ *   The settling-asset glossary says BTCUSD is margined and settled in USD.
+ *   The product table says product 27 and 3136 are margined and settled in INR.
+ *   An example product JSON says "quoted, settled & margined in USD".
+ *   The India user guide says contracts are notionally USD, balances stay INR,
+ *   and realisation is effectively INR at a fixed 85. None of those pages name
+ *   realized_pnl or unrealized_pnl. A symbol such as BTCUSD is not a currency.
+ *   Position PnL stays unused.
  *
  * A USD-settled mark is converted only with the operator rate.
  * An INR-settled mark is already rupees and is not converted.

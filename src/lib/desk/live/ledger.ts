@@ -9,7 +9,15 @@
  *   swagger file, which contradicts the wallet field, so a non-string symbol
  *   is not treated as INR. Authenticated samples were not read.
  * - Wallet.balance: "Total wallet balance". It does not say the figure includes unrealized PnL.
+ *   The docs margins-channel comment "deposits - withdrawals + realised_cashflows"
+ *   is not the India REST field definition. The India cross-margin guide lists
+ *   wallet balances and unrealised PnL as separate collateral terms. Neither
+ *   source was confirmed against an authenticated Wallet.balance sample.
  * - Position.unrealized_pnl / realized_pnl descriptions do not state a unit, so they are not summed.
+ * - The India tax CSV guide says balances remain INR and displayed amounts are
+ *   USD at a fixed 85, and that futures cashflow on that spreadsheet equals
+ *   realised P/L. That article does not define REST Transaction.amount.
+ *   cashflow stays ambiguous. 85 is not applied here.
  * - India isolated-margin guide: unrealized PnL is not part of position margin or order margin.
  *   Those margins are allocated from wallet balance. Available balance is what is left.
  *   https://guides.delta.exchange/delta-exchange-india-user-guide/trading-guide/margin-explainer/margin-explainer
