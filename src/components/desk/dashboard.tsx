@@ -234,7 +234,7 @@ export function DeskDashboard({
           <Stat
             label="Wallet loss"
             value={inr(live?.walletLossInr)}
-            hint="INR total drop since arm. Fixed ₹500 gate. A gap, a rejected close, or an unreadable book can lose more."
+            hint="Trading ledger plus open mark. Fixed ₹500 gate, not a guarantee. A gap, a rejected close, or an unreadable book can lose more."
             valueClass={tone(-(live?.walletLossInr ?? 0))}
           />
         </div>

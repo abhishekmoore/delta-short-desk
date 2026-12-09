@@ -262,7 +262,14 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     riskApprovedQty: 10_000,
   });
   assert.equal("error" in btc, true);
-  const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000, openPnlInr: 0 });
+  const tied = (tradingInr: number) => ({ complete: true as const, tradingInr, externalInr: 0, signedSumInr: tradingInr });
+  const dropped = measureDailyLoss({
+    armedAvailableInr: 100_000,
+    armedTotalInr: 100_000,
+    currentTotalInr: 96_000,
+    openPnlInr: 0,
+    ledger: tied(-4_000),
+  });
   assert.equal(TRIAL_LOSS_CAP_INR, 500);
   assert.equal(dropped.measured, true);
   if (dropped.measured) {
@@ -270,10 +277,25 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     assert.equal(dropped.lossInr, 4_000);
     assert.equal(dropped.limitInr, 500);
   }
-  const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000, openPnlInr: 0 });
+  const unchanged = measureDailyLoss({
+    armedAvailableInr: 100_000,
+    armedTotalInr: 100_000,
+    currentTotalInr: 100_000,
+    openPnlInr: 0,
+    ledger: tied(0),
+  });
   assert.equal(unchanged.measured, true);
   if (unchanged.measured) assert.equal(unchanged.breached, false);
-  assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000, openPnlInr: 0 }).measured, false);
+  assert.equal(
+    measureDailyLoss({
+      armedAvailableInr: 100_000,
+      armedTotalInr: null,
+      currentTotalInr: 100_000,
+      openPnlInr: 0,
+      ledger: tied(0),
+    }).measured,
+    false,
+  );
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
   assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
   const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined);
@@ -440,7 +462,8 @@ test("external wallet cashflows and incomplete transaction history block trial e
   });
   const deposit = await runLiveSession(external.exchange, intent());
   assert.equal(deposit.status, "blocked");
-  assert.match(deposit.error ?? "", /External or unknown wallet cashflow/);
+  assert.match(deposit.error ?? "", /does not match the ledger/);
+  assert.match(deposit.error ?? "", /loss guard is unavailable/);
   assert.equal(external.calls.some((call) => call.method !== "GET"), false);
   const txRead = external.calls.find((call) => call.path === "/v2/wallet/transactions");
   assert.match(txRead?.query ?? "", /start_time=1700000000000000/);
@@ -454,8 +477,35 @@ test("external wallet cashflows and incomplete transaction history block trial e
   });
   const incomplete = await runLiveSession(paginated.exchange, intent());
   assert.equal(incomplete.status, "blocked");
-  assert.match(incomplete.error ?? "", /unreadable or paginated/);
+  assert.match(incomplete.error ?? "", /paginated/);
   assert.equal(paginated.calls.some((call) => call.method !== "GET"), false);
+
+  const unknown = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "not_a_real_type", amount: "1" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const unknownType = await runLiveSession(unknown.exchange, intent());
+  assert.equal(unknownType.status, "blocked");
+  assert.match(unknownType.error ?? "", /Unknown wallet transaction type/);
+  assert.match(unknownType.error ?? "", /not ignored/);
+  assert.equal(unknown.calls.some((call) => call.method !== "GET"), false);
+
+  const reconciled = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "251000" }];
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "deposit", amount: "1000" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const funded = await runLiveSession(reconciled.exchange, intent({ entriesAllowed: false }));
+  assert.equal(funded.status, "entries-blocked");
+  assert.equal(funded.walletLossInr, 0);
+  assert.doesNotMatch(funded.error ?? "", /Unknown wallet transaction/);
+  assert.equal(reconciled.calls.some((call) => call.method === "POST"), false);
 });
 
 test("a rejected proposal and a non-isolated account never reach the order endpoint", async () => {
@@ -873,6 +923,9 @@ test("trial loss uses computed open mark PnL, not unlabeled API pnl fields, and 
   assert.equal(blind.calls.some((call) => call.path === "/v2/profile"), false);
 
   const rich = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "cashflow", amount: "-4000" }], meta: { after: null, before: null } };
+    }
     if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "96000", available_balance: "96000" }];
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
     return undefined;

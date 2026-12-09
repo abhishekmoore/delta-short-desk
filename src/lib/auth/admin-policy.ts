@@ -410,17 +410,38 @@ export function toPublicHealth(input: {
   liveMode: "PAPER" | "LIVE";
   liveEntries: boolean;
   reasons: string[];
+  execution?: "paper" | "live-trial";
+  marketData?: "down" | "connecting" | "live" | "stale";
+  lossGuard?: "active" | "unavailable" | "unknown";
+  kill?: boolean;
+  trial?: "none" | "armed" | "killed" | "expired" | "released";
+  /** Resolved live-trading lock. Omitted callers stay false. */
+  liveTradingEnabled?: boolean;
+  commit?: string | null;
 }) {
+  const execution = input.execution ?? (input.liveMode === "LIVE" ? "live-trial" : "paper");
+  const paper = input.liveMode === "PAPER" && execution !== "live-trial";
+  const reasons = input.reasons.map(sanitizePublicText);
+  if (input.liveMode === "LIVE" && input.liveEntries === false && reasons.length === 0) {
+    reasons.push("Live entries are off and no reason was recorded. Entries stay blocked.");
+  }
+  const commit = input.commit && /^[0-9a-f]{7,40}$/i.test(input.commit) ? input.commit : null;
   return {
     ok: input.ok,
-    paper: true as const,
-    liveTradingEnabled: false as const,
+    paper,
+    liveTradingEnabled: input.liveTradingEnabled === true,
     liveMode: input.liveMode,
     liveEntries: input.liveEntries,
+    execution,
+    marketData: input.marketData ?? "down",
+    lossGuard: input.lossGuard ?? "unknown",
+    kill: input.kill === true,
+    trial: input.trial ?? "none",
     service: "shortline" as const,
     stale: input.stale,
     entriesBlocked: input.entriesBlocked,
-    reasons: input.reasons.map(sanitizePublicText),
+    commit,
+    reasons,
   };
 }
 

@@ -127,6 +127,18 @@ function ok(result: unknown) {
   return { success: true, result };
 }
 
+function tradingPage(amount: number) {
+  return {
+    success: true,
+    result: [{ transaction_type: "cashflow", amount: String(amount) }],
+    meta: { after: null, before: null },
+  };
+}
+
+function tiedLedger(tradingInr: number, externalInr = 0) {
+  return { complete: true as const, tradingInr, externalInr, signedSumInr: tradingInr + externalInr };
+}
+
 function trial(now: number, patch: Partial<TrialRow> = {}): TrialRow {
   return {
     id: "current",
@@ -653,9 +665,27 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   if ("error" in huge) return;
   assert.equal(huge.tradeLossCapInr, 60_000);
   assert.equal(huge.trialLossCapInr, 500);
-  const underCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_501, openPnlInr: 0 });
-  const atCap = measureDailyLoss({ armedAvailableInr: 5_000_000, armedTotalInr: 5_000_000, currentTotalInr: 4_999_500, openPnlInr: 0 });
-  const overCap = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 99_499, openPnlInr: 0 });
+  const underCap = measureDailyLoss({
+    armedAvailableInr: 5_000_000,
+    armedTotalInr: 5_000_000,
+    currentTotalInr: 4_999_501,
+    openPnlInr: 0,
+    ledger: tiedLedger(-499),
+  });
+  const atCap = measureDailyLoss({
+    armedAvailableInr: 5_000_000,
+    armedTotalInr: 5_000_000,
+    currentTotalInr: 4_999_500,
+    openPnlInr: 0,
+    ledger: tiedLedger(-500),
+  });
+  const overCap = measureDailyLoss({
+    armedAvailableInr: 100_000,
+    armedTotalInr: 100_000,
+    currentTotalInr: 99_499,
+    openPnlInr: 0,
+    ledger: tiedLedger(-501),
+  });
   assert.equal(underCap.measured, true);
   assert.equal(atCap.measured, true);
   assert.equal(overCap.measured, true);
@@ -675,18 +705,21 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
     armedTotalInr: 5_000_000,
     currentTotalInr: 5_000_000,
     openPnlInr: -499,
+    ledger: tiedLedger(0),
   });
   const floating500 = measureDailyLoss({
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 5_000_000,
     openPnlInr: -500,
+    ledger: tiedLedger(0),
   });
   const combined501 = measureDailyLoss({
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 4_999_800,
     openPnlInr: -301,
+    ledger: tiedLedger(-200),
   });
   assert.equal(floating499.measured && floating499.breached, false);
   assert.equal(floating500.measured && floating500.breached, true);
@@ -698,6 +731,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
       armedTotalInr: 5_000_000,
       currentTotalInr: 5_000_000,
       openPnlInr: null,
+      ledger: tiedLedger(0),
     }).measured,
     false,
   );
@@ -1403,6 +1437,7 @@ test("a trial loss at the armed INR limit flattens only after the position read 
   const down = { ...walletRow, balance: "96000", available_balance: "96000" };
   let reads = 0;
   const book = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") return tradingPage(-4_000);
     if (call.path === "/v2/wallet/balances") return ok([down]);
     if (call.path === "/v2/positions/margined") return ok([shortRow]);
     if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
@@ -1433,6 +1468,7 @@ test("a trial loss at the armed INR limit flattens only after the position read 
   assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
 
   const stuck = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") return tradingPage(-4_000);
     if (call.path === "/v2/wallet/balances") return ok([down]);
     if (call.path === "/v2/positions/margined") return ok([shortRow]);
     if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);
@@ -1450,6 +1486,7 @@ test("a trial loss at the armed INR limit flattens only after the position read 
   assert.equal(stuck.calls.filter((call) => call.method === "POST" && call.body?.time_in_force === "ioc").length, KILL_ATTEMPTS);
 
   const blind = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") return tradingPage(-4_000);
     if (call.path === "/v2/wallet/balances") return ok([down]);
     if (call.path === "/v2/positions/margined") return ok([shortRow]);
     if (call.path === "/v2/orders" && call.method === "GET") return ok([brokenOrder]);
@@ -1467,6 +1504,7 @@ test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async
   const armed = { armedAvailableInr: 100_000, armedTotalInr: 100_000, kill: false };
 
   const held = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") return tradingPage(-499);
     if (call.path === "/v2/wallet/balances") return ok([walletAt("99501")]);
     // Isolate the realised-wallet 499 INR boundary: no floating loss in this fixture.
     if (call.path === "/v2/positions/margined") return ok([{ ...shortRow, mark_price: "100" }]);
@@ -1481,6 +1519,7 @@ test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async
   assert.equal(held.calls.some((call) => call.method === "POST"), false);
 
   const flat499 = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") return tradingPage(-499);
     if (call.path === "/v2/wallet/balances") return ok([walletAt("99501")]);
     if (call.path === "/v2/positions/margined") return ok([]);
     if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
@@ -1494,6 +1533,7 @@ test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async
 
   const flatAt = async (balance: string) => {
     const book = scripted((call) => {
+      if (call.path === "/v2/wallet/transactions") return tradingPage(Number(balance) - 100_000);
       if (call.path === "/v2/wallet/balances") return ok([walletAt(balance)]);
       if (call.path === "/v2/positions/margined") return ok([]);
       if (call.path === "/v2/orders" && call.method === "GET") return ok([]);
@@ -1511,6 +1551,7 @@ test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async
   const openAt = async (balance: string, confirmFlat: boolean) => {
     let reads = 0;
     const book = scripted((call) => {
+      if (call.path === "/v2/wallet/transactions") return tradingPage(Number(balance) - 100_000);
       if (call.path === "/v2/wallet/balances") return ok([walletAt(balance)]);
       if (call.path === "/v2/positions/margined") return ok([shortRow]);
       if (call.path === "/v2/orders" && call.method === "GET") return ok([pendingStop(4)]);

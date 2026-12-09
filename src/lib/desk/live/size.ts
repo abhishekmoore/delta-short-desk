@@ -1,5 +1,6 @@
 import { DELTA_INDIA_INR_PER_USD } from "./fx.ts";
 import { DEFAULT_CONFIG } from "../types.ts";
+import { LOSS_GUARD_UNAVAILABLE, type LedgerTotals } from "./ledger.ts";
 
 /** Isolated margin is 5% of available INR. Profits do not raise this percent. */
 export const MARGIN_FRACTION = 0.05;
@@ -178,59 +179,126 @@ export function sizeIsolatedShort(input: {
 }
 
 /**
- * Position schema fields realized_pnl and unrealized_pnl do not state a unit
- * (swagger: "Net realized pnl since the position was opened" and "Unrealized
- * pnl on the open position, marked to the current mark price"). They are not
- * a daily-loss input.
+ * Position realized_pnl and unrealized_pnl do not state a unit in the swagger.
+ * They are not added.
  *
- * The entry gate uses the INR wallet total captured at arm time. Delta India
- * keeps balances in INR, and realisation of PnL is in INR, at the fixed rate
- * of 85. Isolated margin sitting in the lock is not a loss: available balance
- * is not the field that is compared.
- * https://guides.delta.exchange/delta-exchange-india-user-guide/account-setup/usd-inr-rate
+ * Realised loss is the signed sum of trading ledger rows (cashflow, commission,
+ * funding, settlement, liquidation fee, rebates, and fill appropriation).
+ * External rows (deposits, withdrawals, transfers, bonuses) are not trading loss.
+ * They still have to appear in the ledger so the wallet balance can be reconciled.
  *
- * An open short is marked with the vanilla identity
- * pnl = signed_size * contract_value * (mark - entry), in the USD quote, times 85.
- * Negative open PnL is added to the realised wallet drawdown for the fixed trial
- * loss cap. If mark or contract value is missing, the loss is unmeasured and the
- * trial gate fails closed; unlabeled API PnL fields are not substituted.
+ * Open loss is signed_size * contract_value * (mark - entry) * 85.
+ * Fees and funding are not inside that formula. They are ledger rows.
+ * Wallet balance is not added on top. If the balance movement does not match
+ * the full ledger sum, within 0.01 INR, the guard is unavailable. That is how
+ * a marked-to-market balance, or a missing row, fails closed instead of
+ * double-counting.
+ *
+ * A stop can gap, a close can be rejected, and an unreadable book sends no
+ * close. ₹500 is not a maximum loss.
  */
+export const WALLET_LEDGER_TOLERANCE_INR = 0.01;
+
 export type DailyLoss =
-  | { measured: true; breached: boolean; lossInr: number; limitInr: number; source: "inr-wallet-total" }
-  | { measured: false; reason: string };
+  | {
+      measured: true;
+      breached: boolean;
+      lossInr: number;
+      limitInr: number;
+      source: "trading-ledger-plus-mark" | "open-mark";
+      guard: "active";
+    }
+  | { measured: false; reason: string; guard: "unavailable" };
 
 export function measureDailyLoss(input: {
   armedAvailableInr: number;
   armedTotalInr: number | null;
   currentTotalInr: number | null;
-  /** Sum of current open-position mark-to-market P&L in INR; null means unmeasurable. */
+  /** Current open-position mark PnL in INR. Null means it cannot be measured. 0 is flat. */
   openPnlInr: number | null;
+  ledger: LedgerTotals | { complete: false; reason: string };
 }): DailyLoss {
   if (!(input.armedAvailableInr > 0)) {
     return {
       measured: false,
-      reason: "Armed available INR is missing. New entries stay off until the trial loss limit can be measured.",
+      guard: "unavailable",
+      reason: `Armed available INR is missing. ${LOSS_GUARD_UNAVAILABLE}`,
     };
   }
-  if (input.armedTotalInr == null || !(input.armedTotalInr > 0) || input.currentTotalInr == null || !Number.isFinite(input.currentTotalInr) || input.currentTotalInr < 0) {
+  const openKnown = input.openPnlInr != null && Number.isFinite(input.openPnlInr);
+  const openLossInr = openKnown ? Math.max(0, -(input.openPnlInr as number)) : null;
+  const markBreach = openLossInr != null && openLossInr >= TRIAL_LOSS_CAP_INR - 1e-9;
+  if (!input.ledger.complete) {
+    if (markBreach && openLossInr != null) {
+      return {
+        measured: true,
+        breached: true,
+        lossInr: openLossInr,
+        limitInr: TRIAL_LOSS_CAP_INR,
+        source: "open-mark",
+        guard: "active",
+      };
+    }
+    return { measured: false, guard: "unavailable", reason: input.ledger.reason };
+  }
+  if (!openKnown) {
     return {
       measured: false,
-      reason: "Wallet total INR was not captured at arm time or now. Position pnl fields are not used. New entries stay off.",
+      guard: "unavailable",
+      reason: `Open-position mark-to-market P&L is unavailable. Position realized_pnl and unrealized_pnl were not used. ${LOSS_GUARD_UNAVAILABLE}`,
     };
   }
-  if (input.openPnlInr == null || !Number.isFinite(input.openPnlInr)) {
+  if (
+    input.armedTotalInr == null ||
+    !(input.armedTotalInr > 0) ||
+    input.currentTotalInr == null ||
+    !Number.isFinite(input.currentTotalInr) ||
+    input.currentTotalInr < 0
+  ) {
+    if (markBreach && openLossInr != null) {
+      return {
+        measured: true,
+        breached: true,
+        lossInr: openLossInr,
+        limitInr: TRIAL_LOSS_CAP_INR,
+        source: "open-mark",
+        guard: "active",
+      };
+    }
     return {
       measured: false,
-      reason: "Open-position mark-to-market P&L is unavailable. No new entry is permitted until it can be measured.",
+      guard: "unavailable",
+      reason: `Wallet total INR was not captured at arm time or now. Position pnl fields are not used. ${LOSS_GUARD_UNAVAILABLE}`,
     };
   }
-  const limitInr = TRIAL_LOSS_CAP_INR;
-  // Wallet-total drawdown captures realised losses; open mark-to-market P&L
-  // captures the still-unrealised component. Profits do not replenish the cap.
-  const realisedWalletLossInr = Math.max(0, input.armedTotalInr - input.currentTotalInr);
-  const openLossInr = Math.max(0, -input.openPnlInr);
-  const lossInr = realisedWalletLossInr + openLossInr;
-  return { measured: true, breached: lossInr >= limitInr - 1e-9, lossInr, limitInr, source: "inr-wallet-total" };
+  const explained = input.currentTotalInr - input.armedTotalInr;
+  if (Math.abs(explained - input.ledger.signedSumInr) > WALLET_LEDGER_TOLERANCE_INR) {
+    if (markBreach && openLossInr != null) {
+      return {
+        measured: true,
+        breached: true,
+        lossInr: openLossInr,
+        limitInr: TRIAL_LOSS_CAP_INR,
+        source: "open-mark",
+        guard: "active",
+      };
+    }
+    return {
+      measured: false,
+      guard: "unavailable",
+      reason: `Wallet balance movement does not match the ledger, so unrealized PnL was not added to the balance. ${LOSS_GUARD_UNAVAILABLE}`,
+    };
+  }
+  const realisedTradingLossInr = Math.max(0, -input.ledger.tradingInr);
+  const lossInr = realisedTradingLossInr + (openLossInr ?? 0);
+  return {
+    measured: true,
+    breached: lossInr >= TRIAL_LOSS_CAP_INR - 1e-9,
+    lossInr,
+    limitInr: TRIAL_LOSS_CAP_INR,
+    source: "trading-ledger-plus-mark",
+    guard: "active",
+  };
 }
 
 /** USD-quote vanilla PnL converted at 85. Null when any required position input is missing. */

@@ -14,6 +14,8 @@ import {
 } from "./reconcile.ts";
 import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { DAILY_LOSS_FRACTION, TRIAL_LOSS_CAP_INR, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
+import { classifyLedger, parseTransactionPage, type LedgerRow } from "./ledger.ts";
+import { noteLossGuard } from "./guard-status.ts";
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
 import { selectInrFuturesWallet, type FuturesWallet } from "./wallet.ts";
@@ -279,8 +281,9 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     };
   };
 
-  const unknownBook = (error: string): LiveReport =>
-    report({
+  const unknownBook = (error: string): LiveReport => {
+    noteLossGuard("unavailable");
+    return report({
       status: "unconfirmed",
       error,
       alert: "CRITICAL: exchange positions are unknown. The book was not treated as flat. No order was sent.",
@@ -288,6 +291,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       positionSize: null,
       marginMode: null,
     });
+  };
 
   let positions: ExchangePosition[];
   try {
@@ -398,41 +402,47 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     marginError = walletError;
   }
   const availableInr = wallet?.available ?? null;
-  let cashflowError: string | null = null;
+  const ledgerRows: LedgerRow[] = [];
+  let ledger: { complete: true; tradingInr: number; externalInr: number; signedSumInr: number } | { complete: false; reason: string } = {
+    complete: false,
+    reason: "Wallet transaction history could not be read. The ₹500 loss guard is unavailable. No new entry.",
+  };
   try {
-    const raw = await callRaw({
-      method: "GET",
-      path: "/v2/wallet/transactions",
-      query: `start_time=${Math.floor(intent.armedAt * 1000)}&end_time=${Math.floor(intent.now * 1000)}&page_size=100`,
-    });
-    const outer = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
-    const envelope = outer?.result && typeof outer.result === "object" && !Array.isArray(outer.result)
-      ? outer.result as Record<string, unknown>
-      : outer;
-    const rows = envelope && "result" in envelope ? envelope.result : null;
-    const meta = envelope?.meta && typeof envelope.meta === "object" ? envelope.meta as Record<string, unknown> : null;
-    if (!Array.isArray(rows) || !meta || (meta.after != null && meta.after !== "")) {
-      cashflowError = "Wallet transaction history is unreadable or paginated. Trial loss cannot be measured.";
-    } else {
-      const allowed = new Set([
-        "commission", "funding", "settlement", "liquidation_fee",
-        "commission_rebate", "trading_credits_paid",
-        "trading_fee_credits_paid_liquidation_fee", "fill_appropriation",
-      ]);
-      for (const row of rows) {
-        if (!row || typeof row !== "object" || Array.isArray(row)) {
-          cashflowError = "Wallet transaction history contains an unreadable row. Trial loss cannot be measured.";
-          break;
-        }
-        const kind = (row as Record<string, unknown>).transaction_type;
-        if (typeof kind !== "string" || !allowed.has(kind)) {
-          cashflowError = `External or unknown wallet cashflow (${String(kind ?? "missing type")}) occurred during the trial. Trial loss cannot be measured.`;
-          break;
-        }
+    let after: string | null = null;
+    let settled = false;
+    for (let page = 0; page < 20; page += 1) {
+      const cursor = after ? `&after=${encodeURIComponent(after)}` : "";
+      const raw = await callRaw({
+        method: "GET",
+        path: "/v2/wallet/transactions",
+        query: `start_time=${Math.floor(intent.armedAt * 1000)}&end_time=${Math.floor(intent.now * 1000)}&page_size=100${cursor}`,
+      });
+      const parsed = parseTransactionPage(raw);
+      if (!parsed.ok) {
+        ledger = { complete: false, reason: parsed.reason };
+        settled = true;
+        break;
       }
+      ledgerRows.push(...parsed.rows);
+      if (!parsed.after) {
+        const classified = classifyLedger(ledgerRows);
+        ledger = classified.complete ? classified : { complete: false, reason: classified.reason };
+        settled = true;
+        break;
+      }
+      after = parsed.after;
+    }
+    if (!settled) {
+      ledger = {
+        complete: false,
+        reason: "Wallet transaction history is still paginated after 20 pages. The ₹500 loss guard is unavailable. No new entry.",
+      };
     }
   } catch {
-    cashflowError = "Wallet transaction history could not be read. Trial loss cannot be measured.";
+    ledger = {
+      complete: false,
+      reason: "Wallet transaction history could not be read. The ₹500 loss guard is unavailable. No new entry.",
+    };
   }
   const marked = openLoss(positions, intent.armedAvailableInr, (position) =>
     intent.productId === position.productId && intent.symbol === position.symbol &&
@@ -444,17 +454,18 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   const loss = measureDailyLoss({
     armedAvailableInr: intent.armedAvailableInr,
     armedTotalInr: intent.armedTotalInr,
-    currentTotalInr: cashflowError == null ? wallet?.total ?? null : null,
+    currentTotalInr: wallet?.total ?? null,
     openPnlInr: marked.value,
+    ledger,
   });
+  noteLossGuard(loss.guard);
   walletLossInr = loss.measured ? loss.lossInr : null;
-  const openLossAloneBreached = cashflowError != null && marked.value != null &&
-    Math.max(0, -marked.value) >= TRIAL_LOSS_CAP_INR - 1e-9;
-  const trialLossBreached = (loss.measured && loss.breached) || openLossAloneBreached;
-  if (cashflowError) bookAlert = cashflowError;
-  else if (marked.alert) bookAlert = marked.alert;
-  else if (loss.measured && loss.breached) {
-    bookAlert = `DAILY LOSS: INR wallet total is down ${loss.lossInr.toFixed(2)} since arm (limit ${loss.limitInr.toFixed(2)}). No new entry.`;
+  const trialLossBreached = loss.measured && loss.breached;
+  const openLossAloneBreached = loss.measured && loss.source === "open-mark" && loss.breached;
+  if (!loss.measured) bookAlert = loss.reason;
+  else if (marked.alert && !trialLossBreached) bookAlert = marked.alert;
+  else if (trialLossBreached) {
+    bookAlert = `Trial loss ${loss.lossInr.toFixed(2)} INR has reached the fixed limit ${loss.limitInr.toFixed(2)} (${loss.source === "open-mark" ? "open mark only; the ledger did not confirm the wallet" : "trading ledger plus open mark"}). No new entry. A gap, a rejected close, or an unreadable book can lose more.`;
   }
   if (orderBook == null || !orderBook.ok || orderBook.truncated) {
     const open = positions.find((position) => position.size !== 0) ?? null;
@@ -907,7 +918,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   if (!loss.measured) {
     return report({
       status: "blocked",
-      error: cashflowError ?? loss.reason,
+      error: loss.reason,
       walletAvailableInr: availableInr,
       marginMode,
     });

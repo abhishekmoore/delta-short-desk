@@ -72,3 +72,12 @@ export function assessTrial(input: {
   }
   return { mode: "LIVE", entriesAllowed: true, paperFill: false, manageExchange: true, reasons: [] };
 }
+
+/** Display phase only. Does not change expiry, kill, or release behaviour. */
+export function trialPhase(trial: TrialRow | null, now: number): "none" | "armed" | "killed" | "expired" | "released" {
+  if (!trial) return "none";
+  if (trial.releasedAt != null) return "released";
+  if (trial.killedAt != null) return "killed";
+  if (now >= trial.expiresAt) return "expired";
+  return "armed";
+}

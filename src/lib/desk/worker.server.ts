@@ -7,6 +7,7 @@ import { createDeskWorker } from "./worker.ts";
 import { noteLeaseEpoch, noteReadOnlyCycle } from "./live/authority.ts";
 import { acquireManagementAuthority, releaseManagementAuthority, stateDirFromEnv } from "./live/token-store.ts";
 import { whenLiveLockIdle } from "./live/lock.ts";
+import { startIndiaMarketFeed, stopIndiaMarketFeed } from "./market/feed.ts";
 
 const globalRef = globalThis as typeof globalThis & {
   __shortlineWorker?: { stop: () => void };
@@ -27,6 +28,7 @@ export function startDeskWorker(): void {
       );
     });
   if (globalRef.__shortlineWorker) return;
+  startIndiaMarketFeed();
   const config = resolveConfig(process.env);
   const owner = `${hostname()}-${process.pid}`;
   process.env.SHORTLINE_LEASE_OWNER = owner;
@@ -62,6 +64,7 @@ export function startDeskWorker(): void {
   });
   globalRef.__shortlineWorker = worker;
   const stop = () => {
+    stopIndiaMarketFeed();
     worker.stop();
     void whenLiveLockIdle().finally(async () => {
       await releaseManagementAuthority();

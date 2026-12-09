@@ -306,6 +306,118 @@ describe("public health", () => {
     assert.equal(body.reasons[2].includes("hds-x2qriasfh7yc"), false);
     assert.equal(JSON.stringify(body).includes("secret-pass"), false);
   });
+
+  it("reports paper only for paper mode and refuses an empty live-entry block", () => {
+    const paper = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: false,
+      liveMode: "PAPER",
+      liveEntries: false,
+      execution: "paper",
+      marketData: "down",
+      lossGuard: "unknown",
+      kill: false,
+      trial: "none",
+      reasons: ["Paper mode. No live trial is armed."],
+    });
+    assert.equal(paper.paper, true);
+    assert.equal(paper.execution, "paper");
+    assert.equal(paper.liveTradingEnabled, false);
+    assert.equal(paper.liveEntries, false);
+
+    const killed = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: true,
+      liveMode: "LIVE",
+      liveEntries: false,
+      execution: "live-trial",
+      marketData: "live",
+      lossGuard: "active",
+      kill: true,
+      trial: "killed",
+      liveTradingEnabled: false,
+      commit: "not-a-commit",
+      reasons: ["Kill switch is on. New entries are blocked."],
+    });
+    assert.equal(killed.paper, false);
+    assert.equal(killed.execution, "live-trial");
+    assert.equal(killed.liveTradingEnabled, false);
+    assert.equal(killed.marketData, "live");
+    assert.equal(killed.lossGuard, "active");
+    assert.equal(killed.kill, true);
+    assert.equal(killed.trial, "killed");
+    assert.equal(killed.commit, null);
+    assert.match(killed.reasons.join(" "), /Kill switch/);
+
+    const expired = toPublicHealth({
+      ok: false,
+      stale: true,
+      entriesBlocked: true,
+      liveMode: "LIVE",
+      liveEntries: false,
+      execution: "live-trial",
+      marketData: "stale",
+      lossGuard: "unavailable",
+      kill: false,
+      trial: "expired",
+      reasons: ["One-hour trial has expired. New entries are off. The open position is still managed."],
+    });
+    assert.equal(expired.paper, false);
+    assert.equal(expired.trial, "expired");
+    assert.equal(expired.lossGuard, "unavailable");
+    assert.match(expired.reasons[0], /expired/);
+
+    const armed = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: false,
+      liveMode: "LIVE",
+      liveEntries: true,
+      execution: "live-trial",
+      marketData: "connecting",
+      lossGuard: "active",
+      kill: false,
+      trial: "armed",
+      commit: "f39be4a529e9a27042fbb5a764c01502369b27b4",
+      reasons: [],
+    });
+    assert.equal(armed.paper, false);
+    assert.equal(armed.liveEntries, true);
+    assert.deepEqual(armed.reasons, []);
+    assert.equal(armed.commit, "f39be4a529e9a27042fbb5a764c01502369b27b4");
+    assert.equal(armed.marketData, "connecting");
+
+    const missing = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: true,
+      liveMode: "LIVE",
+      liveEntries: false,
+      reasons: [],
+    });
+    assert.equal(missing.paper, false);
+    assert.equal(missing.liveMode, "LIVE");
+    assert.equal(missing.liveEntries, false);
+    assert.equal(missing.reasons.length > 0, true);
+    assert.match(missing.reasons[0], /no reason was recorded/);
+
+    const released = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: false,
+      liveMode: "PAPER",
+      liveEntries: false,
+      execution: "paper",
+      trial: "released",
+      lossGuard: "unknown",
+      reasons: ["Paper mode. No live trial is armed."],
+    });
+    assert.equal(released.paper, true);
+    assert.equal(released.trial, "released");
+    assert.equal(released.liveTradingEnabled, false);
+  });
 });
 
 describe("wiring", () => {
@@ -342,6 +454,12 @@ describe("wiring", () => {
   it("publishes health through the allowlist", () => {
     const source = readFileSync(new URL("../../routes/api/health.ts", import.meta.url), "utf8");
     assert.match(source, /toPublicHealth/);
+    assert.match(source, /gate\.reasons/);
+    assert.match(source, /marketFeedStatus/);
+    assert.match(source, /readLossGuard/);
+    assert.match(source, /trialPhase/);
+    assert.match(source, /liveTradingEnabled: config\.liveTradingEnabled/);
+    assert.doesNotMatch(source, /paper:\s*true/);
     assert.doesNotMatch(source, /worker:/);
   });
 });

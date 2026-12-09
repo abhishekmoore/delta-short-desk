@@ -17,6 +17,7 @@ import { runOutageManagement } from "./live/outage.ts";
 import { applyTrial } from "./live/token.ts";
 import { managementAuthorityRevoked, managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./live/token-store.ts";
 import { INDIA_API_ORIGIN } from "./live/product.ts";
+import { overlaySocketMarks, socketTickerFallback } from "./market/feed.ts";
 
 let specCache: { at: number; rows: Record<string, unknown>[] } | null = null;
 
@@ -107,7 +108,16 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
     paperFill: trialLoaded && gate.paperFill,
       loadBook: () => loadBook(config.startingEquity),
       save: (book, nextView, next) => saveCycle(book, nextView, next),
-      fetchTickers: () => fetchTickers(config.apiBase),
+      fetchTickers: async () => {
+        const nowMs = Date.now();
+        try {
+          return overlaySocketMarks(await fetchTickers(config.apiBase), nowMs);
+        } catch (error) {
+          const fallback = socketTickerFallback(nowMs);
+          if (fallback.length > 0) return fallback;
+          throw error;
+        }
+      },
       fetchSpecs: async () => {
         const stamped = Date.now();
         if (specCache && stamped - specCache.at < 10 * 60_000) return indexSpecs(specCache.rows, config.maxLeverage);

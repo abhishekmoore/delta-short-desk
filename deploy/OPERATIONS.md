@@ -52,17 +52,40 @@ The desk button **Check account** sends authenticated GETs only: wallet, `GET /v
 
 ## INR and loss
 
-The platform rate is fixed at 1 USD = 85 INR. An INR wallet row is used as rupees. A USD-only row is multiplied by 85. The two are not added.
+The platform rate is fixed at 1 USD = 85 INR. That number is the India product guide's USD-INR rate used by this desk. It is not a live FX print and it is not configurable. An INR wallet row is used as rupees. A USD-only row is multiplied by 85. The two are not added.
 
-The trial gate is a fixed ₹500 drop in the INR wallet `balance` captured at arm time. It does not scale with wallet size and it is not 3% of the wallet. Reaching ₹500 blocks new entries and starts the existing reduce-only exit. That exit is not assumed to succeed. A stop can gap, a reduce-only close can be rejected, and an unreadable or truncated order book sends no close, so the loss can exceed ₹500. Position `realized_pnl` and `unrealized_pnl` are not used, because the position schema does not state their unit. If the wallet total was not stored at arm time, new entries stay off. An open short can also raise an alert from the vanilla formula `signed size * contract value * (mark - entry) * 85` when mark and contract value are present. That alert uses 3% of armed available INR. It does not force-close, and a missing mark is reported as unmeasured instead of being filled in from the API pnl fields.
+The ₹500 trial gate is not a wallet-balance drop and it is not a maximum loss. Realised trading loss is `max(0, −sum of trading ledger amounts)` since arm. Trading types, from the India swagger `TransactionTypes` enum, are `cashflow`, `commission`, `funding`, `settlement`, `liquidation_fee`, `commission_rebate`, `trading_credits_paid`, `trading_fee_credits_paid_liquidation_fee`, and `fill_appropriation`. Deposits, withdrawals, transfers, bonuses, and the other published types are external. They are not trading loss, but they must appear in the ledger. Any type that is not in that enum, a non-numeric amount, a rejected page, or a book still paginated after 20 pages makes the guard unavailable. New entries stop. The desk does not pretend the cap is active.
+
+Open loss is `max(0, −signed_size × contract_value × (mark − entry) × 85)`. Fees and funding are ledger rows, not a second copy inside that formula. Wallet `balance` is not added. It is a reconciliation check: the change in wallet total since arm must match the signed sum of every ledger row within 0.01 INR. If it does not, the balance may already include unrealized PnL, or a row is missing, so the guard is unavailable instead of double-counting. The one exception is an open mark loss that is already at or past ₹500. That lower bound still starts the existing reduce-only exit (`source: open-mark`). Position `realized_pnl` and `unrealized_pnl` are not used. The swagger does not state their unit.
+
+Reaching a measured ₹500 blocks new entries and starts that reduce-only exit. A stop can gap, a close can be rejected, and an unreadable or truncated order book sends no close, so the loss can exceed ₹500. Flat is claimed only after a fresh `GET /v2/positions` shows size 0. A POST body is not a close. A separate open-mark alert at 3% of armed available INR does not force-close.
+
+## Which risk number applies
+
+These numbers were not raised in this change. A lower number stays lower.
+
+| Path | Control | Value |
+| --- | --- | --- |
+| Live hard ceiling | `LIVE_LEVERAGE_CAP` | 5. Nothing in code goes above this. |
+| Live default | `LIVE_MAX_LEVERAGE` | 3 when unset. The env can only lower the configured cap. |
+| Outage management | `configuredLeverageCap` in the outage intent | 2. Entries stay off. Not raised to 3 or 5. |
+| Isolated margin | `MARGIN_FRACTION` | 5% of current available INR. Not 50%. |
+| Reserve | `RESERVE_FRACTION` | 20% of available INR must remain. |
+| Per-trade planned loss | `maxRiskFrac` of armed available INR | 1.2%. Not 5% of the wallet. |
+| Trial loss | `TRIAL_LOSS_CAP_INR` | Fixed ₹500. Not a percent of the wallet. Not a guaranteed maximum. |
+| Open positions, live | `accountReadyForNewEntry` | One. A new entry is refused while any position is open. |
+| Paper book | `DEFAULT_CONFIG` | max leverage 3, max 2 positions, 40% margin utilisation, 1.2% per trade, 12% halt drawdown, $10,000 start. |
+| Trial length | `TRIAL_MS` | One hour. Expiry blocks entries and still manages an open short. It does not flatten and it does not return to paper. |
+| Kill | `KILL LIVE` | Entries off. Open shorts are reduce-only closed only after `GET /v2/positions` confirms size 0. |
+| Consecutive losses | none | There is no consecutive-loss control. |
+
+## Health
+
+`GET /api/health`. `liveTradingEnabled` is `resolveConfig().liveTradingEnabled`, which stays `false` even if `LIVE_TRADING_ENABLED=true`. `paper` is true only for paper execution. `liveMode` is `PAPER` or `LIVE`. `liveEntries` is true only inside an armed, unlocked, unkilled hour. A live mode with entries off always has a reason. `marketData` is the public socket state (`down`, `connecting`, `live`, `stale`). `lossGuard` is `active`, `unavailable`, or `unknown`. `ok: false` is HTTP 503. `commit` is set only when `SHORTLINE_COMMIT` is a 7–40 character hex SHA. The payload does not include the worker owner, API keys, wallet balances, or the admin password.
 
 ## systemd
 
 `deploy/shortline.service` runs `node .output/server/index.mjs`, restarts on failure, and reads `/etc/shortline.env`. Follow [CHECKLIST.md](CHECKLIST.md). Do not use `npm run build` for the VPS process. That preset is Vercel. The VPS build is `npm run build:vps`.
-
-## Health
-
-`GET /api/health`. `liveTradingEnabled` stays `false` (the paper lock). `liveMode` is `PAPER` or `LIVE`. `liveEntries` is true only inside an armed, unlocked, unkilled hour. `ok: false` is HTTP 503.
 
 Logs must not contain the API secret. The live audit writer redacts keys whose names look like `api_key`, `secret`, `signature`, `password`, or `token`.
 
