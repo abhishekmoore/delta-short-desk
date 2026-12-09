@@ -41,6 +41,8 @@ export type MarketFeedStatus = {
   subscribed: string[];
   lastMessageAt: number | null;
   lastHeartbeatAt: number | null;
+  /** Exchange timestamp of the newest accepted tick. Not the time the socket opened. */
+  lastTickAt: number | null;
   lastError: string | null;
   usingRestFallback: boolean;
 };
@@ -54,6 +56,21 @@ type SocketLike = {
 export function reconnectDelayMs(attempt: number): number {
   const step = Math.max(0, Math.min(5, Math.floor(attempt)));
   return Math.min(30_000, 1_000 * 2 ** step);
+}
+
+/** Public market socket only. A bad value keeps the India endpoint. No credentials. */
+export function marketSocketUrl(env: Record<string, string | undefined> = process.env): string {
+  const raw = env.SHORTLINE_MARKET_WS?.trim() ?? "";
+  if (!raw) return INDIA_PUBLIC_WS;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return INDIA_PUBLIC_WS;
+  }
+  if (url.protocol !== "ws:" && url.protocol !== "wss:") return INDIA_PUBLIC_WS;
+  if (url.username || url.password) return INDIA_PUBLIC_WS;
+  return url.href;
 }
 
 function num(value: unknown): number | null {
@@ -129,9 +146,11 @@ export class IndiaMarketFeed {
   private readonly ticks = new Map<string, MarketTick>();
   private lastMessageAt: number | null = null;
   private lastHeartbeatAt: number | null = null;
+  private lastTickAt: number | null = null;
   private lastError: string | null = null;
   private connecting = false;
   private opened = false;
+  private statusListener: (() => void) | null = null;
   private readonly url: string;
   private symbols: string[];
   private readonly now: () => number;
@@ -170,6 +189,21 @@ export class IndiaMarketFeed {
     this.connect();
   }
 
+  /** Worker-only. The listener publishes status. It must not place an order. */
+  setStatusListener(listener: (() => void) | null): void {
+    this.statusListener = listener;
+  }
+
+  private notifyStatus(): void {
+    const listener = this.statusListener;
+    if (!listener) return;
+    try {
+      listener();
+    } catch {
+      // Publication failure stays in the publisher. The socket stays up.
+    }
+  }
+
   stop(): void {
     this.stopped = true;
     this.epoch += 1;
@@ -182,14 +216,20 @@ export class IndiaMarketFeed {
     const socket = this.socket;
     this.socket = null;
     socket?.close();
+    this.notifyStatus();
   }
 
   status(now = this.now()): MarketFeedStatus {
     const last = Math.max(this.lastHeartbeatAt ?? 0, this.lastMessageAt ?? 0);
     const heartbeatStale = last > 0 && now - last > HEARTBEAT_STALE_MS;
     const fresh = this.opened && [...this.ticks.values()].some((tick) => tickIsFresh(tick, now));
+    const tickStale =
+      this.opened &&
+      this.lastTickAt != null &&
+      !fresh &&
+      now - this.lastTickAt > TICK_STALE_MS;
     let state: MarketFeedState = "down";
-    if (this.socket && this.opened && heartbeatStale) state = "stale";
+    if (this.socket && this.opened && (heartbeatStale || tickStale)) state = "stale";
     else if (this.socket && fresh) state = "live";
     else if (this.socket || this.connecting) state = "connecting";
     return {
@@ -198,6 +238,7 @@ export class IndiaMarketFeed {
       subscribed: [...this.symbols],
       lastMessageAt: this.lastMessageAt,
       lastHeartbeatAt: this.lastHeartbeatAt,
+      lastTickAt: this.lastTickAt,
       lastError: this.stopped && !this.socket ? this.lastError ?? "Market socket has not been started." : this.lastError,
       usingRestFallback: state !== "live",
     };
@@ -254,6 +295,7 @@ export class IndiaMarketFeed {
       this.connecting = false;
       this.lastError = error instanceof Error ? error.message : "Market socket failed to open.";
       this.scheduleReconnect();
+      this.notifyStatus();
       return;
     }
     if (epoch !== this.epoch || this.stopped) {
@@ -263,6 +305,7 @@ export class IndiaMarketFeed {
     this.socket = socket;
     const current = () => epoch === this.epoch && this.socket === socket;
     this.armWatchdog();
+    this.notifyStatus();
     socket.addEventListener("open", () => {
       if (!current()) return;
       this.connecting = false;
@@ -280,6 +323,7 @@ export class IndiaMarketFeed {
         );
       }
       this.armWatchdog();
+      this.notifyStatus();
     });
     socket.addEventListener("message", (event) => {
       if (!current()) return;
@@ -288,7 +332,11 @@ export class IndiaMarketFeed {
       const parsed = parseTickerFrame(event.data);
       if (!parsed) return;
       if (parsed.heartbeat) this.lastHeartbeatAt = this.now();
-      for (const tick of parsed.ticks) this.ticks.set(tick.symbol, tick);
+      for (const tick of parsed.ticks) {
+        this.ticks.set(tick.symbol, tick);
+        if (this.lastTickAt == null || tick.timestampMs >= this.lastTickAt) this.lastTickAt = tick.timestampMs;
+      }
+      if (parsed.heartbeat || parsed.ticks.length > 0) this.notifyStatus();
     });
     socket.addEventListener("close", () => {
       if (epoch !== this.epoch) return;
@@ -296,10 +344,12 @@ export class IndiaMarketFeed {
       this.opened = false;
       if (this.socket === socket) this.socket = null;
       this.scheduleReconnect();
+      this.notifyStatus();
     });
     socket.addEventListener("error", () => {
       if (epoch !== this.epoch) return;
       this.lastError = "Market socket error. REST tickers remain the fallback. No order was sent.";
+      this.notifyStatus();
     });
   }
 
@@ -336,7 +386,7 @@ export class IndiaMarketFeed {
 let active: IndiaMarketFeed | null = null;
 
 export function startIndiaMarketFeed(): IndiaMarketFeed {
-  if (!active) active = new IndiaMarketFeed();
+  if (!active) active = new IndiaMarketFeed({ url: marketSocketUrl() });
   active.start();
   return active;
 }
@@ -357,6 +407,7 @@ export function marketFeedStatus(): MarketFeedStatus {
       subscribed: [],
       lastMessageAt: null,
       lastHeartbeatAt: null,
+      lastTickAt: null,
       lastError: "Market socket has not been started.",
       usingRestFallback: true,
     };

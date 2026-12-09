@@ -3,8 +3,8 @@ import { assessHealth } from "@/lib/desk/health";
 import { assessTrial, trialPhase } from "@/lib/desk/live/gate";
 import { readLossGuard } from "@/lib/desk/live/guard-status";
 import { loadTrial } from "@/lib/desk/live/persist";
-import { marketFeedStatus } from "@/lib/desk/market/feed";
-import { loadBook, loadRuntime } from "@/lib/desk/store";
+import { observePublishedMarket } from "@/lib/desk/market/publish";
+import { loadBook, loadMarketPublication, loadRuntime } from "@/lib/desk/store";
 import { resolveConfig } from "@/lib/desk/types";
 
 export const Route = createFileRoute("/api/health")({
@@ -15,11 +15,12 @@ export const Route = createFileRoute("/api/health")({
         const config = resolveConfig(process.env);
         const admin = readAdminMode(process.env);
         const now = Date.now();
-        const market = marketFeedStatus();
         const commit = process.env.SHORTLINE_COMMIT ?? null;
         try {
           const runtime = await loadRuntime();
           const book = await loadBook(config.startingEquity);
+          const published = await loadMarketPublication();
+          const market = observePublishedMarket(published, now);
           const openUnverified = book.positions.filter((position) => position.state === "UNVERIFIED").length;
           const check = assessHealth({
             runtime,
@@ -37,15 +38,20 @@ export const Route = createFileRoute("/api/health")({
           });
           const reasons = [...check.reasons, ...gate.reasons];
           if (admin.state === "misconfigured") reasons.push("Private admin authentication is misconfigured.");
+          const lossGuard = gate.manageExchange ? readLossGuard() : "unknown";
           const body = toPublicHealth({
             ok: check.ok && admin.state !== "misconfigured",
             stale: check.stale,
             entriesBlocked: runtime.entriesBlocked,
+            runtimeEntriesBlocked: runtime.entriesBlocked,
             liveMode: gate.mode,
             liveEntries: gate.entriesAllowed,
             execution: gate.manageExchange ? "live-trial" : "paper",
             marketData: market.state,
-            lossGuard: gate.manageExchange ? readLossGuard() : "unknown",
+            marketTickAt: market.tickAt,
+            marketError: market.error,
+            marketFresh: market.fresh,
+            lossGuard,
             kill: trial?.killedAt != null,
             trial: trialPhase(trial, now),
             liveTradingEnabled: config.liveTradingEnabled,
@@ -61,10 +67,12 @@ export const Route = createFileRoute("/api/health")({
               ok: false,
               stale: true,
               entriesBlocked: true,
+              runtimeEntriesBlocked: true,
               liveMode: "PAPER",
               liveEntries: false,
               execution: "paper",
-              marketData: market.state,
+              marketData: "down",
+              marketFresh: false,
               lossGuard: "unknown",
               kill: false,
               trial: "none",

@@ -8,6 +8,8 @@ import { noteLeaseEpoch, noteReadOnlyCycle } from "./live/authority.ts";
 import { acquireManagementAuthority, releaseManagementAuthority, stateDirFromEnv } from "./live/token-store.ts";
 import { whenLiveLockIdle } from "./live/lock.ts";
 import { startIndiaMarketFeed, stopIndiaMarketFeed } from "./market/feed.ts";
+import { createMarketPublisher, MARKET_PUBLISH_INTERVAL_MS } from "./market/publish.ts";
+import { writeMarketPublication } from "./store.ts";
 
 const globalRef = globalThis as typeof globalThis & {
   __shortlineWorker?: { stop: () => void };
@@ -28,7 +30,29 @@ export function startDeskWorker(): void {
       );
     });
   if (globalRef.__shortlineWorker) return;
-  startIndiaMarketFeed();
+  const feed = startIndiaMarketFeed();
+  let lastPublishLog = 0;
+  const publisher = createMarketPublisher({
+    read: () => {
+      const status = feed.status();
+      return { state: status.state, lastTickAt: status.lastTickAt, lastError: status.lastError };
+    },
+    write: (row) => writeMarketPublication(row),
+  });
+  const publishOnce = () => {
+    void publisher.tick().catch((error: unknown) => {
+      const at = Date.now();
+      if (at - lastPublishLog < 30_000) return;
+      lastPublishLog = at;
+      console.error(
+        "[shortline] market status was not published",
+        redactSensitiveText(error instanceof Error ? error.message : "failed"),
+      );
+    });
+  };
+  feed.setStatusListener(publishOnce);
+  const publishTimer = setInterval(publishOnce, MARKET_PUBLISH_INTERVAL_MS);
+  publishOnce();
   const config = resolveConfig(process.env);
   const owner = `${hostname()}-${process.pid}`;
   process.env.SHORTLINE_LEASE_OWNER = owner;
@@ -64,6 +88,8 @@ export function startDeskWorker(): void {
   });
   globalRef.__shortlineWorker = worker;
   const stop = () => {
+    clearInterval(publishTimer);
+    feed.setStatusListener(null);
     try {
       stopIndiaMarketFeed();
     } finally {
