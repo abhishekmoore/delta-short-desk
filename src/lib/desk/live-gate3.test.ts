@@ -14,6 +14,7 @@ import { Pool, type PoolClient } from "pg";
 import type { Sql } from "../db.ts";
 import { ARM_PHRASE, KILL_PHRASE, PAPER_PHRASE, assessTrial, type TrialRow } from "./live/gate.ts";
 import { armLiveTrial, killLiveTrial, returnToPaper, type LivePanel } from "./live/control.ts";
+import { testingRiskPolicy } from "./live/testing-policy.ts";
 import {
   commitTrialTransition,
   loadTrial,
@@ -753,6 +754,7 @@ test("control arm loses to a kill committed on another connection and does not c
       sql,
       exchange,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       auditLive: async () => undefined,
       probeAccount: async () => {
         entered.resolve();
@@ -799,6 +801,7 @@ test("control kill and return use the database transaction and do not call the e
         sql,
         exchange,
         panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
         auditLive: async () => {
           throw new Error("audit down");
         },
@@ -819,6 +822,7 @@ test("control kill and return use the database transaction and do not call the e
       killLiveTrial(KILL_PHRASE, now + 10, {
         sql,
         panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
         auditLive: async () => undefined,
       }),
       /Worker lease was lost/,
@@ -838,6 +842,7 @@ test("control kill and return use the database transaction and do not call the e
     await killLiveTrial(KILL_PHRASE, now + 30, {
       sql,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       auditLive: async () => {
         throw new Error("audit down");
       },
@@ -852,6 +857,7 @@ test("control kill and return use the database transaction and do not call the e
       returnToPaper(PAPER_PHRASE, now + 40, {
         sql,
         panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
         auditLive: async () => undefined,
         readExchangeBook: async () => ({ sizes: [2], orderBook: "open" }),
       }),
@@ -863,6 +869,7 @@ test("control kill and return use the database transaction and do not call the e
     await returnToPaper(PAPER_PHRASE, now + 50, {
       sql,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       auditLive: async () => undefined,
       readExchangeBook: async () => ({ sizes: [], orderBook: "empty" }),
     });
@@ -883,6 +890,7 @@ test("production arm, kill, and return fail closed without an owner, an epoch, o
     const io = {
       sql,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       auditLive: async () => undefined,
       probeAccount: async () => {
         probes += 1;
@@ -1001,6 +1009,7 @@ test("a database release whose token write fails does not authorize an entry or 
         returnToPaper(PAPER_PHRASE, now, {
           sql,
           panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
           auditLive: async () => undefined,
           readExchangeBook: async () => ({ sizes: [], orderBook: "empty" }),
           writeManagementToken: async (_dir, token) => {
@@ -1114,6 +1123,7 @@ test("a kill whose token write fails keeps the latch and does not clear the save
         killLiveTrial(KILL_PHRASE, now, {
           sql,
           panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
           auditLive: async () => undefined,
           writeManagementToken: async (_dir, token) => {
             seen.token = token;

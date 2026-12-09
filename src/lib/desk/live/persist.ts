@@ -329,3 +329,44 @@ export async function loadLastAudit(kind: string): Promise<{ kind: string; at: s
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { kind: row.kind, at, payload: {} };
   return { kind: row.kind, at, payload: payload as Record<string, unknown> };
 }
+
+/**
+ * Newest-first close losses from live-pass audits.
+ * Protected and blocked rows are not closes. The raw payload is not returned.
+ * A missing walletLossInr, or a window that ends before the table does, is unknown.
+ * An empty table is a known streak input of no closes.
+ */
+export async function loadRecentCloseLosses(): Promise<
+  { known: true; closes: { walletLossInr: number | null }[] } | { known: false }
+> {
+  const sql = await db();
+  const closes: { walletLossInr: number | null }[] = [];
+  let before: string | null = null;
+  type AuditRow = { at: string | Date; payload: unknown };
+  for (let page = 0; page < 5; page += 1) {
+    const rows: AuditRow[] = await sql.query<AuditRow>(
+      before
+        ? "select at, payload from live_audit where kind = $1 and at < $2 order by at desc limit 100"
+        : "select at, payload from live_audit where kind = $1 order by at desc limit 100",
+      before ? ["live-pass", before] : ["live-pass"],
+    );
+    for (const row of rows) {
+      const payload = typeof row.payload === "string" ? (JSON.parse(row.payload) as unknown) : row.payload;
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { known: false };
+      const record = payload as Record<string, unknown>;
+      const status = typeof record.status === "string" ? record.status : "";
+      if (status !== "flattened" && status !== "killed") continue;
+      const loss = record.walletLossInr;
+      if (typeof loss === "number" && Number.isFinite(loss)) closes.push({ walletLossInr: loss });
+      else if (typeof loss === "string" && loss.trim() !== "" && Number.isFinite(Number(loss))) closes.push({ walletLossInr: Number(loss) });
+      else return { known: false };
+    }
+    if (rows.length < 100) return { known: true, closes };
+    const last: AuditRow | undefined = rows[rows.length - 1];
+    if (!last) return { known: false };
+    const at: string = last.at instanceof Date ? last.at.toISOString() : String(last.at);
+    if (!at || at === before) return { known: false };
+    before = at;
+  }
+  return { known: false };
+}

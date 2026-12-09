@@ -10,7 +10,8 @@ import { probeAccount } from "./live/probe.ts";
 import { liveProductAllowed } from "./live/product.ts";
 import { reconcile, stopCoversPosition } from "./live/reconcile.ts";
 import { signaturePreimage, signDelta, redact } from "./live/sign.ts";
-import { TRIAL_LOSS_CAP_INR, liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
+import { liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
+import { testingRiskPolicy, testingSizingLimits } from "./live/testing-policy.ts";
 import { marginModeFromSubaccounts } from "./live/margin.ts";
 import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { selectInrFuturesWallet } from "./live/wallet.ts";
@@ -87,6 +88,8 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     maxQty: null,
     riskApproved: true,
     riskApprovedQty: 10_000,
+    riskPolicy: testingRiskPolicy(500, 85),
+    consecutiveLosingCloses: 0,
     shortGeneration: 1,
     ...patch,
   };
@@ -181,7 +184,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   if ("error" in wallet) return;
   assert.equal(wallet.available, 100_000);
   assert.equal(wallet.asset, "INR");
-  const usdOnly = selectInrFuturesWallet([{ asset_symbol: "USD", available_balance: "100", balance: "100", user_id: 7 }]);
+  const usdOnly = selectInrFuturesWallet([{ asset_symbol: "USD", available_balance: "100", balance: "100", user_id: 7 }], 85);
   assert.ok(!("error" in usdOnly));
   if ("error" in usdOnly) return;
   assert.equal(usdOnly.available, 8_500);
@@ -190,10 +193,12 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in duplicate && duplicate.error.includes("More than one"), true);
   const empty = selectInrFuturesWallet([{ ...walletRow, available_balance: "0" }]);
   assert.equal("error" in empty && empty.error.includes("zero"), true);
+  const unconverted = selectInrFuturesWallet([{ asset_symbol: "USD", available_balance: "100", balance: "100", user_id: 7 }]);
+  assert.equal("error" in unconverted, true);
   const inrZeroUsdFallback = selectInrFuturesWallet([
     { ...walletRow, available_balance: "0", balance: "0" },
     { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
-  ]);
+  ], 85);
   assert.ok(!("error" in inrZeroUsdFallback));
   if (!("error" in inrZeroUsdFallback)) {
     assert.equal(inrZeroUsdFallback.asset, "USD");
@@ -204,7 +209,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   const invalidInrUsdFallback = selectInrFuturesWallet([
     { ...walletRow, available_balance: "not-a-number", balance: "0" },
     { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
-  ]);
+  ], 85);
   assert.ok(!("error" in invalidInrUsdFallback));
   if (!("error" in invalidInrUsdFallback)) assert.equal(invalidInrUsdFallback.available, 8337.65);
   const missingTotal = selectInrFuturesWallet([{ ...walletRow, balance: undefined }]);
@@ -213,9 +218,13 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in invalidTotal && invalidTotal.error.includes("balance is missing or invalid"), true);
   const nullTotal = selectInrFuturesWallet([{ ...walletRow, balance: null }]);
   assert.equal("error" in nullTotal && nullTotal.error.includes("balance is missing or invalid"), true);
-  assert.equal(liveLeverage({ configuredCap: 50, exchangeCap: 100 }), 5);
-  assert.equal(liveLeverage({ configuredCap: 3, exchangeCap: 100 }), 3);
-  assert.equal(marginBudget(10_000), 500);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 50, exchangeCap: 100 }), null);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 5, exchangeCap: 100 }), 5);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 3, exchangeCap: 100 }), 3);
+  assert.equal(marginBudget(10_000, 0.05), 500);
 
   const cases = [
     { available: 10_000, qty: 1, margin: 425, notional: 850, loss: 85.935 },
@@ -224,6 +233,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   ];
   for (const row of cases) {
     const sized = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
       availableInr: row.available,
       armedAvailableInr: row.available,
       remainingTrialInr: 10_000,
@@ -248,6 +258,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     assert.ok(sized.plannedLossInr < sized.marginInr);
   }
   const btc = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 10_000,
     armedAvailableInr: 10_000,
     remainingTrialInr: 10_000,
@@ -264,13 +275,14 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in btc, true);
   const tied = (tradingInr: number) => ({ complete: true as const, tradingInr, externalInr: 0, signedSumInr: tradingInr });
   const dropped = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 100_000,
     currentTotalInr: 96_000,
     openPnlInr: 0,
     ledger: tied(-4_000),
   });
-  assert.equal(TRIAL_LOSS_CAP_INR, 500);
   assert.equal(dropped.measured, true);
   if (dropped.measured) {
     assert.equal(dropped.breached, true);
@@ -278,6 +290,8 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     assert.equal(dropped.limitInr, 500);
   }
   const unchanged = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 100_000,
     currentTotalInr: 100_000,
@@ -288,6 +302,8 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   if (unchanged.measured) assert.equal(unchanged.breached, false);
   assert.equal(
     measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
       armedAvailableInr: 100_000,
       armedTotalInr: null,
       currentTotalInr: 100_000,
@@ -296,8 +312,10 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     }).measured,
     false,
   );
-  assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
-  assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
+  assert.equal(vanillaOpenPnlInr({
+    inrPerUsd: 85, size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
+  assert.equal(vanillaOpenPnlInr({
+    inrPerUsd: 85, size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
   const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined);
   assert.equal("marginMode" in mode && mode.marginMode, "isolated");
   assert.equal("error" in marginModeFromSubaccounts([{ id: 7, margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined), true);
@@ -418,7 +436,7 @@ test("open loss still triggers the fixed cap when external cashflows make wallet
   });
   const report = await runLiveSession(book.exchange, intent());
   assert.equal(report.status, "flattened", report.error ?? report.alert ?? "no report details");
-  assert.match(report.error ?? "", /mark loss alone reached the fixed 500 INR trial cap/);
+  assert.match(report.error ?? "", /configured loss limit of 500\.00 INR/);
   assert.equal(book.calls.some((call) => call.body?.reduce_only === "true"), true);
   assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
 });

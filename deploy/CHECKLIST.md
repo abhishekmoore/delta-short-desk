@@ -10,7 +10,7 @@ One process only. The systemd unit runs the Node server. That process serves the
 2. Create an API key on that same account. Enable read and trade only. Do not enable withdrawals.
 3. `GET /v2/profile` is rejected for API keys after 19 August 2026. The desk does not call it. It reads `GET /v2/sub_accounts` and accepts the row whose `id` equals the wallet `user_id` only when `margin_mode` is exactly `isolated`. If that row is missing, arming is refused.
 4. Flatten every position and cancel every resting order before arming. Arming is refused otherwise.
-5. Balances are INR. The platform USD rate is fixed at 85 and is not a live FX print. Position `realized_pnl` and `unrealized_pnl` do not state a unit, so they are not the trial-loss input. The trial gate is fixed ₹500 of realised trading-ledger loss plus open mark loss (`signed size × contract value × (mark − entry) × 85`). Wallet balance is a reconciliation check, not a second copy of that loss. An unknown transaction type, a transaction whose asset is missing or not the selected INR wallet, a ledger that does not match the balance, or a missing mark blocks new entries and reports the guard unavailable. A USD-display wallet is not converted into a measured INR ledger. Reaching a measured ₹500 starts the existing reduce-only exit. It is not a maximum loss: a stop can gap, a close can be rejected, and an unreadable book sends no close. Live leverage defaults to 3, hard-capped at 5, and outage management uses 2. Isolated margin is 5% of available INR. Per-trade planned loss is 1.2% of the armed available balance. See OPERATIONS.md. Do not raise these.
+5. Balances are INR. `SHORTLINE_INR_PER_USD` is the operator's rate and is not a live FX print. There is no hardcoded 85 conversion on the live path. Position `realized_pnl` and `unrealized_pnl` do not state a unit, so they are not the loss input and they are not treated as zero. The loss limit is the tighter of `SHORTLINE_DAILY_LOSS_INR` and armed available times `SHORTLINE_MAX_DRAWDOWN_FRAC`. Both must be set. A missing key blocks new entries and does not invent a flatten number. Realised trading-ledger loss plus open mark loss is `signed size × contract value × (mark − entry) × the configured rate`. Wallet balance is a reconciliation check, not a second copy of that loss. An unknown transaction type, a transaction whose asset is missing or not the selected INR wallet, a ledger that does not match the balance, or a missing mark blocks new entries and reports the guard unavailable. A USD-display wallet is not a measured INR ledger. Reaching the configured limit starts the existing reduce-only exit. It is not a maximum loss: a stop can gap, a close can be rejected, and an unreadable book sends no close. Live leverage, margin, reserve, per-trade risk, position count, and consecutive losses come from the same policy and are refused above their ceilings. Outage management uses the configured outage cap, or 2 when the policy is missing, and does not open entries. See OPERATIONS.md. Do not raise these ceilings.
 
 ## 1. Host packages
 
@@ -60,7 +60,18 @@ Put only this shape in the file. Replace the database password. Leave the API li
 LIVE_TRADING_ENABLED=false
 DESK_LIVE_UNLOCK=I_UNDERSTAND_LIVE_RISK
 DELTA_API_BASE=https://api.india.delta.exchange
-LIVE_MAX_LEVERAGE=2
+# Required before a live entry. Blank values block entries. They are not defaults.
+# SHORTLINE_DAILY_LOSS_INR=
+# SHORTLINE_PER_TRADE_RISK_FRAC=
+# SHORTLINE_MAX_DRAWDOWN_FRAC=
+# SHORTLINE_MARGIN_FRACTION=
+# SHORTLINE_RESERVE_FRACTION=
+# SHORTLINE_MAX_LIVE_POSITIONS=
+# SHORTLINE_MAX_CONSECUTIVE_LOSSES=
+# SHORTLINE_LEVERAGE_CAP=
+# SHORTLINE_OUTAGE_LEVERAGE_CAP=
+# SHORTLINE_INR_PER_USD=
+# SHORTLINE_OPEN_MARK_ALERT_FRAC=
 DESK_CYCLE_MS=60000
 SLIPPAGE_BPS=5
 DATABASE_URL=postgres://shortline:replace-this-password@127.0.0.1:5432/shortline

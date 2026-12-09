@@ -228,13 +228,13 @@ export function DeskDashboard({
           <Stat
             label="Open P&L"
             value={inr(live?.openPnlInr)}
-            hint="Mark formula times ₹85. API pnl fields unused."
+            hint="Mark formula times the configured INR rate. API pnl fields unused."
             valueClass={tone(live?.openPnlInr ?? 0)}
           />
           <Stat
             label="Wallet loss"
             value={inr(live?.walletLossInr)}
-            hint="Trading ledger plus open mark. Fixed ₹500 gate, not a guarantee. A gap, a rejected close, or an unreadable book can lose more."
+            hint="Trading ledger plus open mark. Configured loss limit, not a guarantee. A gap, a rejected close, or an unreadable book can lose more."
             valueClass={tone(-(live?.walletLossInr ?? 0))}
           />
         </div>

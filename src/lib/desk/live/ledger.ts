@@ -1,5 +1,5 @@
 /**
- * Wallet-transaction classification for the ₹500 trial gate.
+ * Wallet-transaction classification for the configured loss guard.
  *
  * Official sources, read 2026-12-09:
  * - Swagger host api.india.delta.exchange, definition TransactionTypes.
@@ -27,7 +27,7 @@
  * makes the guard unavailable. USD amounts are not multiplied by 85.
  */
 
-export const LOSS_GUARD_UNAVAILABLE = "The ₹500 loss guard is unavailable. No new entry.";
+export const LOSS_GUARD_UNAVAILABLE = "The loss guard is unavailable. No new entry.";
 
 /** Enum copied from swagger TransactionTypes. Interest_credit appears twice in that file. */
 export const PUBLISHED_TRANSACTION_TYPES = [

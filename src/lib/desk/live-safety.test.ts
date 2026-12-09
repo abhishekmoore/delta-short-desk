@@ -10,7 +10,8 @@ import { readMarginedBook, readOrderBook, stopCoversPosition } from "./live/reco
 import { stableStopClientId } from "./live/orders.ts";
 import { KILL_ATTEMPTS, KILL_BOOK_UNREADABLE, TRIAL_LOSS_BOOK_UNREADABLE, TRIAL_LOSS_CONFIRMED_FLAT, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { beginLiveExecution, endLiveExecution, liveExecutionInFlight, withLiveLock } from "./live/lock.ts";
-import { TRIAL_LOSS_CAP_INR, enforcedTradeLossCapInr, liveLeverage, liveRiskSnapshot, measureDailyLoss, sizeIsolatedShort } from "./live/size.ts";
+import { enforcedTradeLossCapInr, liveLeverage, liveRiskSnapshot, measureDailyLoss, sizeIsolatedShort } from "./live/size.ts";
+import { testingRiskPolicy, testingSizingLimits } from "./live/testing-policy.ts";
 import {
   closeAlreadyWorking,
   coverLimitPrice,
@@ -97,6 +98,8 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     maxQty: null,
     riskApproved: true,
     riskApprovedQty: 10_000,
+    riskPolicy: testingRiskPolicy(500, 85),
+    consecutiveLosingCloses: 0,
     shortGeneration: 1,
     ...patch,
   };
@@ -572,6 +575,7 @@ test("market data failure still reconciles an open position and does not enter",
           throw new Error("products down");
         },
         loadLastAudit: async () => null,
+        loadRecentCloseLosses: async () => ({ known: true, closes: [] }),
         auditLive: async (_kind, payload) => {
           saved.payload = payload as Record<string, unknown>;
         },
@@ -609,10 +613,16 @@ test("market data failure still reconciles an open position and does not enter",
 
 test("risk caps stay short-only, max 5x, 5% isolated, and contract value is not assumed to be 1", () => {
   assert.equal(DELTA_INDIA_INR_PER_USD, 85);
-  assert.equal(liveLeverage({ configuredCap: 100, exchangeCap: 100 }), 5);
-  assert.equal(liveLeverage({ configuredCap: 3, exchangeCap: 100 }), 3);
-  assert.equal(liveLeverage({ configuredCap: 3, exchangeCap: 2 }), 2);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 100, exchangeCap: 100 }), null);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 5, exchangeCap: 100 }), 5);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 3, exchangeCap: 100 }), 3);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 3, exchangeCap: 2 }), 2);
   const unit = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 100_000,
     armedAvailableInr: 100_000,
     remainingTrialInr: 10_000,
@@ -627,6 +637,7 @@ test("risk caps stay short-only, max 5x, 5% isolated, and contract value is not 
     riskApprovedQty: 10_000,
   });
   const fraction = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 100_000,
     armedAvailableInr: 100_000,
     remainingTrialInr: 10_000,
@@ -650,22 +661,29 @@ test("risk caps stay short-only, max 5x, 5% isolated, and contract value is not 
 });
 
 test("the live INR planned-loss cap is independent of paper quantity and refuses a missing limit", () => {
-  const snapshot = liveRiskSnapshot({ availableInr: 100_000, totalInr: 250_000 });
+  const snapshot = liveRiskSnapshot({
+    policy: testingRiskPolicy(500, 85), availableInr: 100_000, totalInr: 250_000 });
   assert.ok(!("error" in snapshot));
   if ("error" in snapshot) return;
   assert.equal(snapshot.tradeLossCapInr, 1_200);
   assert.equal(snapshot.trialLossCapInr, 500);
-  assert.equal(TRIAL_LOSS_CAP_INR, 500);
-  assert.equal(enforcedTradeLossCapInr(100_000), 1_200);
-  assert.equal(enforcedTradeLossCapInr(100_000, Number.NaN), null);
-  assert.equal("error" in liveRiskSnapshot({ availableInr: 100_000, totalInr: null }), true);
-  assert.equal("error" in liveRiskSnapshot({ availableInr: null, totalInr: 100_000 }), true);
-  const huge = liveRiskSnapshot({ availableInr: 5_000_000, totalInr: 5_000_000 });
+  assert.equal(enforcedTradeLossCapInr(100_000, 0.012, 85), 1_200);
+  assert.equal(enforcedTradeLossCapInr(100_000, Number.NaN, 85), null);
+  const missingPolicy = liveRiskSnapshot({ availableInr: 100_000, totalInr: 250_000, policy: null });
+  assert.equal("error" in missingPolicy && missingPolicy.error.includes("not configured"), true);
+  assert.equal("error" in liveRiskSnapshot({
+    policy: testingRiskPolicy(500, 85), availableInr: 100_000, totalInr: null }), true);
+  assert.equal("error" in liveRiskSnapshot({
+    policy: testingRiskPolicy(500, 85), availableInr: null, totalInr: 100_000 }), true);
+  const huge = liveRiskSnapshot({
+    policy: testingRiskPolicy(500, 85), availableInr: 5_000_000, totalInr: 5_000_000 });
   assert.ok(!("error" in huge));
   if ("error" in huge) return;
   assert.equal(huge.tradeLossCapInr, 60_000);
   assert.equal(huge.trialLossCapInr, 500);
   const underCap = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 4_999_501,
@@ -673,6 +691,8 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
     ledger: tiedLedger(-499),
   });
   const atCap = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 4_999_500,
@@ -680,6 +700,8 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
     ledger: tiedLedger(-500),
   });
   const overCap = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 100_000,
     currentTotalInr: 99_499,
@@ -701,6 +723,8 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   assert.equal(overCap.breached, true);
 
   const floating499 = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 5_000_000,
@@ -708,6 +732,8 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
     ledger: tiedLedger(0),
   });
   const floating500 = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 5_000_000,
@@ -715,6 +741,8 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
     ledger: tiedLedger(0),
   });
   const combined501 = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 4_999_800,
@@ -727,6 +755,8 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   assert.equal(combined501.measured && combined501.breached, true);
   assert.equal(
     measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
       armedAvailableInr: 5_000_000,
       armedTotalInr: 5_000_000,
       currentTotalInr: 5_000_000,
@@ -737,6 +767,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   );
 
   const tight = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 100_000,
     armedAvailableInr: 10_000,
     remainingTrialInr: 10_000,
@@ -751,6 +782,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
     riskApprovedQty: 10_000,
   });
   const loose = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 100_000,
     armedAvailableInr: 100_000,
     remainingTrialInr: 500,
@@ -774,6 +806,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   assert.ok(loose.plannedLossInr <= 500 + 1e-6);
 
   const remainder = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 100_000,
     armedAvailableInr: 100_000,
     remainingTrialInr: 1,
@@ -792,6 +825,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   assert.match(remainder.error, /remaining trial budget/);
 
   const oneTooMuch = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 100_000,
     armedAvailableInr: 1_000,
     remainingTrialInr: 500,
@@ -810,6 +844,7 @@ test("the live INR planned-loss cap is independent of paper quantity and refuses
   assert.match(oneTooMuch.error, /INR planned-loss cap/);
 
   const missing = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 100_000,
     armedAvailableInr: 0,
     remainingTrialInr: 500,
@@ -1499,7 +1534,7 @@ test("a trial loss at the armed INR limit flattens only after the position read 
   assert.equal(blind.calls.some((call) => call.method === "POST"), false);
 });
 
-test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async () => {
+test("a configured 500 INR daily loss ignores wallet size at 499, 500, and 501", async () => {
   const walletAt = (balance: string) => ({ ...walletRow, balance, available_balance: "100000" });
   const armed = { armedAvailableInr: 100_000, armedTotalInr: 100_000, kill: false };
 
@@ -1541,7 +1576,7 @@ test("a fixed 500 INR trial cap ignores wallet size at 499, 500, and 501", async
     });
     const report = await runLiveSession(book.exchange, intent({ ...armed, entriesAllowed: true }));
     assert.equal(report.status, "daily-loss");
-    assert.match(report.error ?? "", /fixed 500 INR cap/);
+    assert.match(report.error ?? "", /configured 500\.00 INR limit/);
     assert.match(report.alert ?? "", /limit 500\.00/);
     assert.equal(book.calls.some((call) => call.method === "POST"), false);
   };

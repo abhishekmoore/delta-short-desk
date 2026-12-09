@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LOSS_GUARD_UNAVAILABLE, classifyLedger, ledgerClass, parseTransactionPage } from "./live/ledger.ts";
-import { TRIAL_LOSS_CAP_INR, measureDailyLoss } from "./live/size.ts";
+import { measureDailyLoss } from "./live/size.ts";
 
 const inr = { asset: "INR" as const, assetId: null };
 const row = (
@@ -114,9 +114,10 @@ test("a foreign asset, a USD wallet, or a missing asset does not count as INR lo
   assert.match(usdWallet.reason, /not converted into INR/);
 });
 
-test("499, 500, and 501 use the trading ledger and do not add the wallet again", () => {
-  assert.equal(TRIAL_LOSS_CAP_INR, 500);
+test("499, 500, and 501 use the configured daily loss and do not add the wallet again", () => {
   const under = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 4_999_501,
@@ -124,6 +125,8 @@ test("499, 500, and 501 use the trading ledger and do not add the wallet again",
     ledger: tied(-499),
   });
   const at = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 5_000_000,
     armedTotalInr: 5_000_000,
     currentTotalInr: 4_999_500,
@@ -131,6 +134,8 @@ test("499, 500, and 501 use the trading ledger and do not add the wallet again",
     ledger: tied(-500),
   });
   const over = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 100_000,
     currentTotalInr: 99_499,
@@ -144,6 +149,8 @@ test("499, 500, and 501 use the trading ledger and do not add the wallet again",
 
 test("open mark loss is added once, and a matching deposit is not a trading loss", () => {
   const floating = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 250_000,
     currentTotalInr: 250_000,
@@ -152,6 +159,8 @@ test("open mark loss is added once, and a matching deposit is not a trading loss
   });
   assert.equal(floating.measured && floating.breached && floating.lossInr === 500 && floating.source === "trading-ledger-plus-mark", true);
   const deposit = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 250_000,
     currentTotalInr: 251_000,
@@ -160,6 +169,8 @@ test("open mark loss is added once, and a matching deposit is not a trading loss
   });
   assert.equal(deposit.measured && deposit.breached === false && deposit.lossInr === 0, true);
   const combined = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 250_000,
     currentTotalInr: 249_800,
@@ -168,6 +179,8 @@ test("open mark loss is added once, and a matching deposit is not a trading loss
   });
   assert.equal(combined.measured && combined.lossInr === 501 && combined.breached, true);
   const profitDoesNotNet = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 250_000,
     currentTotalInr: 250_100,
@@ -179,6 +192,8 @@ test("open mark loss is added once, and a matching deposit is not a trading loss
 
 test("an unexplained balance move is unavailable unless open mark loss alone reaches 500", () => {
   const unexplained = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 100_000,
     currentTotalInr: 99_000,
@@ -188,6 +203,8 @@ test("an unexplained balance move is unavailable unless open mark loss alone rea
   assert.equal(unexplained.measured, false);
   if (!unexplained.measured) assert.match(unexplained.reason, /does not match the ledger/);
   const lowerBound = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 100_000,
     currentTotalInr: 100_000,
@@ -196,6 +213,8 @@ test("an unexplained balance move is unavailable unless open mark loss alone rea
   });
   assert.equal(lowerBound.measured && lowerBound.source === "open-mark" && lowerBound.lossInr === 680 && lowerBound.breached, true);
   const missingMark = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
     armedAvailableInr: 100_000,
     armedTotalInr: 100_000,
     currentTotalInr: 100_000,

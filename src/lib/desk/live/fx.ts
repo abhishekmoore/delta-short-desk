@@ -1,10 +1,8 @@
 /**
- * Delta Exchange India user guide, USD-INR Rate:
- * https://guides.delta.exchange/delta-exchange-india-user-guide/account-setup/usd-inr-rate
- *
- * Contracts are notionally quoted in USD. The platform rate is fixed at
- * 1 USD = 85 INR. Balances stay in INR. This is not a market FX print and
- * it is not BTC_INR/BTCUSD or ETH_INR/ETHUSD.
+ * Delta Exchange India user guide example only.
+ * Live sizing, mark PnL, and wallet conversion do not import this module.
+ * A live INR-per-USD rate is accepted only from SHORTLINE_INR_PER_USD.
+ * This constant is not a market FX print and it is not a live default.
  *
  * Guide example: a deposit of INR 15,000 is shown as 176.47 USD (15,000 / 85).
  */
