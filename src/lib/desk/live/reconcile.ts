@@ -130,6 +130,8 @@ export function parseOrder(row: unknown): RestingOrder | null {
     stopOrderType: item.stop_order_type == null ? null : String(item.stop_order_type),
     stopPrice: Number.isFinite(Number(item.stop_price)) && Number(item.stop_price) > 0 ? Number(item.stop_price) : null,
     stopTriggerMethod: item.stop_trigger_method == null ? null : String(item.stop_trigger_method),
+    orderType: item.order_type == null ? null : String(item.order_type),
+    limitPrice: Number.isFinite(Number(item.limit_price)) && Number(item.limit_price) > 0 ? Number(item.limit_price) : null,
     reduceOnly: String(item.reduce_only) === "true" || item.reduce_only === true,
     side: String(item.side ?? ""),
     size: Number(item.size ?? 0) || 0,
