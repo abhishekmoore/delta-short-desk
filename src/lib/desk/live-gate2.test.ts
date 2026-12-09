@@ -434,7 +434,7 @@ test("entries and risk off still restore a stop from the fresh size and do not s
   let stopSize = 0;
   const book = scripted((call) => {
     if (call.path === "/v2/positions/margined") return ok([shortRow]);
-    if (call.path === "/v2/orders" && call.method === "GET") return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: stableStopClientId("current", 27, 4), stop_order_type: "stop_loss_order", stop_price: "11", stop_trigger_method: "mark_price", reduce_only: "true", side: "buy", size: stopSize, state: "pending" }] : []);
+    if (call.path === "/v2/orders" && call.method === "GET") return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: stableStopClientId("current", 27, 4), stop_order_type: "stop_loss_order", stop_price: "11", stop_trigger_method: "mark_price", order_type: "limit_order", limit_price: "11.0055", reduce_only: "true", side: "buy", size: stopSize, state: "pending" }] : []);
     if (call.body?.stop_order_type === "stop_loss_order") {
       stopSize = Number(call.body.size);
       return ok({ id: 8 });
@@ -675,7 +675,7 @@ test("database outage refuses to invent a contract tick size for a missing stop"
         return ok({ id: 8 });
       }
       if (call.path === "/v2/orders" && call.method === "GET") {
-        return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: stableStopClientId("current", 27, 1), stop_order_type: "stop_loss_order", stop_price: "11", stop_trigger_method: "mark_price", reduce_only: "true", side: "buy", size: stopSize, state: "open" }] : []);
+        return ok(stopSize ? [{ id: 1, product_id: 27, client_order_id: stableStopClientId("current", 27, 1), stop_order_type: "stop_loss_order", stop_price: "11", stop_trigger_method: "mark_price", order_type: "limit_order", limit_price: "11.0055", reduce_only: "true", side: "buy", size: stopSize, state: "open" }] : []);
       }
       return undefined;
     });
@@ -779,6 +779,8 @@ test("database outage refuses to invent a contract tick size for a missing stop"
       stop_order_type: "stop_loss_order",
       stop_price: "11.5",
       stop_trigger_method: "mark_price",
+      order_type: "limit_order",
+      limit_price: "11.50575",
     };
     const coveredBook = scripted((call) => {
       if (call.path === "/v2/positions/margined") return ok([shortRow]);
