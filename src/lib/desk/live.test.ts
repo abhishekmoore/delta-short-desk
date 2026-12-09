@@ -359,7 +359,7 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
         state: "",
       },
       { productId: 27, size: -4 },
-      { clientOrderId: "expected-stop", stopPrice: 11 },
+      { clientOrderId: "expected-stop", stopPrice: 11, limitPrice: 11.0055 },
     ),
     false,
   );
