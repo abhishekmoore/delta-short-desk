@@ -417,6 +417,19 @@ describe("public health", () => {
     assert.equal(released.paper, true);
     assert.equal(released.trial, "released");
     assert.equal(released.liveTradingEnabled, false);
+
+    const advertised = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: false,
+      liveMode: "PAPER",
+      liveEntries: false,
+      liveTradingEnabled: true,
+      reasons: ["Paper mode. No live trial is armed."],
+    });
+    assert.equal(advertised.liveTradingEnabled, false);
+    assert.equal(advertised.paper, true);
+    assert.match(advertised.reasons.join(" "), /LIVE_TRADING_ENABLED was ignored/);
   });
 });
 

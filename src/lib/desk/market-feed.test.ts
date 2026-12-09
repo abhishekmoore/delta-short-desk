@@ -91,7 +91,7 @@ test("the public socket subscribes, restores the subscription, and never sends a
   assert.equal(sockets.length, 1);
   assert.equal(feed.status().state, "connecting");
   sockets[0]?.emitOpen();
-  assert.equal(feed.status().state, "live");
+  assert.equal(feed.status().state, "connecting");
   const sent = sockets[0]?.sent ?? [];
   assert.equal(sent[0], JSON.stringify({ type: "enable_heartbeat" }));
   assert.equal(
@@ -135,4 +135,60 @@ test("the public socket subscribes, restores the subscription, and never sends a
   const before = sockets.length;
   queued.forEach((row) => row.fn());
   assert.equal(sockets.length, before);
+});
+
+test("a late close from an old socket does not open another connection", async () => {
+  const sockets: FakeSocket[] = [];
+  const queued: { fn: () => void; ms: number; live: boolean }[] = [];
+  const feed = new IndiaMarketFeed({
+    symbols: ["BTCUSD"],
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      socket.close = () => {
+        socket.closed = true;
+        queueMicrotask(() => {
+          for (const listener of socket.listeners.close) listener({});
+        });
+      };
+      sockets.push(socket);
+      return socket;
+    },
+    schedule: (fn, ms) => {
+      const row = { fn, ms, live: true };
+      queued.push(row);
+      return () => {
+        row.live = false;
+      };
+    },
+  });
+  feed.start();
+  sockets[0]?.emitOpen();
+  feed.stop();
+  feed.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(queued.filter((row) => row.live && row.ms === 1000).length, 0);
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[1]?.closed, false);
+  feed.stop();
+});
+
+test("named symbols replace an empty subscription and an unchanged list does not resubscribe", () => {
+  const sockets: FakeSocket[] = [];
+  const feed = new IndiaMarketFeed({
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    schedule: () => () => undefined,
+  });
+  feed.start();
+  sockets[0]?.emitOpen();
+  assert.deepEqual(sockets[0]?.sent, [JSON.stringify({ type: "enable_heartbeat" })]);
+  feed.setSymbols(["ethusd", "BTCUSD", "BTCUSD"]);
+  assert.match(sockets[0]?.sent.at(-1) ?? "", /"symbols":\["BTCUSD","ETHUSD"\]/);
+  const count = sockets[0]?.sent.length ?? 0;
+  feed.setSymbols(["ETHUSD", "BTCUSD"]);
+  assert.equal(sockets[0]?.sent.length, count);
+  feed.stop();
 });

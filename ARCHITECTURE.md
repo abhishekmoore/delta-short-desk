@@ -45,7 +45,7 @@ Workflow A is a separate graph node, `agent6-manage-open-shorts`. It uses `manag
 
 ## 4. Two market-data paths
 
-`fetchTickers` loads `GET {DELTA_API_BASE}/v2/tickers` once per cycle (12s timeout, two retries). The worker also opens the public India market socket `wss://public-socket.india.delta.exchange`, channel `ticker`, with heartbeats. Fresh socket marks overlay the REST rows. If REST throws and the socket still has fresh marks, those marks are the fallback for open-position management. The socket never places an order. A stale or down socket leaves execution on REST and blocks new entries when the book is not fresh.
+`fetchTickers` loads `GET {DELTA_API_BASE}/v2/tickers` once per cycle (12s timeout, two retries). The worker also opens the public India market socket `wss://public-socket.india.delta.exchange`, channel `ticker`, with heartbeats. It subscribes to the perpetual symbols from that REST response. `symbols: ["all"]` acknowledges and heartbeats, but a 20s probe received no ticker frame, so it is not used. Fresh socket marks overlay the REST rows. If REST throws and the socket still has fresh marks, those marks are the fallback for open-position management. The socket never places an order. A stale or down socket leaves execution on REST and blocks new entries when the book is not fresh.
 
 Discovery (`selectUniverse` in `src/lib/desk/universe.ts`) keeps a contract only when all of these hold:
 
@@ -186,7 +186,7 @@ A restarted process calls `loadBook` against that directory or Postgres. The int
 `src/lib/desk/delta.ts`
 
 - `fetchTickers`: `GET /v2/tickers`
-- Public market socket: `wss://public-socket.india.delta.exchange`, subscribe `{type:"subscribe", payload:{channels:[{name:"ticker", symbols:[...]}]}}`. No API key. Heartbeat every ~30s. Silence past 35s reconnects. This is market data only.
+- Public market socket: `wss://public-socket.india.delta.exchange`, subscribe `{type:"subscribe", payload:{channels:[{name:"ticker", symbols:[...] }]}}` with the perpetual symbols from REST, not `["all"]`. No API key. Heartbeat every ~30s. Silence past 35s reconnects. A socket that does not open within 35s is closed and retried. This is market data only.
 - `fetchProducts`: `GET /v2/products?contract_types=perpetual_futures&states=live`
 - `fetchCandles`: `GET /v2/history/candles?resolution=15m|1h|4h`
 

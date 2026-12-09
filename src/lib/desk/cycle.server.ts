@@ -17,7 +17,7 @@ import { runOutageManagement } from "./live/outage.ts";
 import { applyTrial } from "./live/token.ts";
 import { managementAuthorityRevoked, managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./live/token-store.ts";
 import { INDIA_API_ORIGIN } from "./live/product.ts";
-import { overlaySocketMarks, socketTickerFallback } from "./market/feed.ts";
+import { overlaySocketMarks, setIndiaMarketSymbols, socketTickerFallback } from "./market/feed.ts";
 
 let specCache: { at: number; rows: Record<string, unknown>[] } | null = null;
 
@@ -111,7 +111,13 @@ async function execute(allowDiscovery: boolean): Promise<DeskView> {
       fetchTickers: async () => {
         const nowMs = Date.now();
         try {
-          return overlaySocketMarks(await fetchTickers(config.apiBase), nowMs);
+          const rows = await fetchTickers(config.apiBase);
+          setIndiaMarketSymbols(
+            rows
+              .filter((row) => String(row.contract_type ?? "") === "perpetual_futures")
+              .map((row) => String(row.symbol ?? "")),
+          );
+          return overlaySocketMarks(rows, nowMs);
         } catch (error) {
           const fallback = socketTickerFallback(nowMs);
           if (fallback.length > 0) return fallback;

@@ -403,7 +403,7 @@ test("open loss still triggers the fixed cap when external cashflows make wallet
   let exposureReads = 0;
   const book = scripted((call) => {
     if (call.path === "/v2/wallet/transactions") {
-      return { success: true, result: [{ transaction_type: "deposit", amount: "5000" }], meta: { after: null, before: null } };
+      return { success: true, result: [{ transaction_type: "deposit", amount: "5000", asset_symbol: "INR" }], meta: { after: null, before: null } };
     }
     if (call.path === "/v2/positions/margined") return [{ ...shortRow, mark_price: "102" }];
     if (call.path === "/v2/orders") return [pendingStop(4)];
@@ -455,7 +455,7 @@ test("live management refreshes position size, entry and mark before measuring r
 test("external wallet cashflows and incomplete transaction history block trial entries", async () => {
   const external = scripted((call) => {
     if (call.path === "/v2/wallet/transactions") {
-      return { success: true, result: [{ transaction_type: "deposit", amount: "1000" }], meta: { after: null, before: null } };
+      return { success: true, result: [{ transaction_type: "deposit", amount: "1000", asset_symbol: "INR" }], meta: { after: null, before: null } };
     }
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
     return undefined;
@@ -482,7 +482,7 @@ test("external wallet cashflows and incomplete transaction history block trial e
 
   const unknown = scripted((call) => {
     if (call.path === "/v2/wallet/transactions") {
-      return { success: true, result: [{ transaction_type: "not_a_real_type", amount: "1" }], meta: { after: null, before: null } };
+      return { success: true, result: [{ transaction_type: "not_a_real_type", amount: "1", asset_symbol: "INR" }], meta: { after: null, before: null } };
     }
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
     return undefined;
@@ -496,7 +496,7 @@ test("external wallet cashflows and incomplete transaction history block trial e
   const reconciled = scripted((call) => {
     if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "251000" }];
     if (call.path === "/v2/wallet/transactions") {
-      return { success: true, result: [{ transaction_type: "deposit", amount: "1000" }], meta: { after: null, before: null } };
+      return { success: true, result: [{ transaction_type: "deposit", amount: "1000", asset_symbol: "INR" }], meta: { after: null, before: null } };
     }
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
     return undefined;
@@ -506,6 +506,33 @@ test("external wallet cashflows and incomplete transaction history block trial e
   assert.equal(funded.walletLossInr, 0);
   assert.doesNotMatch(funded.error ?? "", /Unknown wallet transaction/);
   assert.equal(reconciled.calls.some((call) => call.method === "POST"), false);
+
+  const generic = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "249500" }];
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "cashflow", amount: "-500", asset_symbol: "INR" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const genericLoss = await runLiveSession(generic.exchange, intent());
+  assert.equal(genericLoss.status, "blocked");
+  assert.match(genericLoss.error ?? "", /cashflow/);
+  assert.match(genericLoss.error ?? "", /not counted and not ignored/);
+  assert.equal(generic.calls.some((call) => call.method === "POST"), false);
+
+  const foreign = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "249400" }];
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "settlement", amount: "-600", asset_symbol: "USD" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const foreignLoss = await runLiveSession(foreign.exchange, intent());
+  assert.equal(foreignLoss.status, "blocked");
+  assert.match(foreignLoss.error ?? "", /not the selected INR wallet/);
+  assert.equal(foreign.calls.some((call) => call.method === "POST"), false);
 });
 
 test("a rejected proposal and a non-isolated account never reach the order endpoint", async () => {
@@ -924,7 +951,7 @@ test("trial loss uses computed open mark PnL, not unlabeled API pnl fields, and 
 
   const rich = scripted((call) => {
     if (call.path === "/v2/wallet/transactions") {
-      return { success: true, result: [{ transaction_type: "cashflow", amount: "-4000" }], meta: { after: null, before: null } };
+      return { success: true, result: [{ transaction_type: "settlement", amount: "-4000", asset_symbol: "INR" }], meta: { after: null, before: null } };
     }
     if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "96000", available_balance: "96000" }];
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];

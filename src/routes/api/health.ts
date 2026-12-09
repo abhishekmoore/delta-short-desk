@@ -45,7 +45,7 @@ export const Route = createFileRoute("/api/health")({
             liveEntries: gate.entriesAllowed,
             execution: gate.manageExchange ? "live-trial" : "paper",
             marketData: market.state,
-            lossGuard: readLossGuard(),
+            lossGuard: gate.manageExchange ? readLossGuard() : "unknown",
             kill: trial?.killedAt != null,
             trial: trialPhase(trial, now),
             liveTradingEnabled: config.liveTradingEnabled,

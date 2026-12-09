@@ -182,8 +182,15 @@ export function sizeIsolatedShort(input: {
  * Position realized_pnl and unrealized_pnl do not state a unit in the swagger.
  * They are not added.
  *
- * Realised loss is the signed sum of trading ledger rows (cashflow, commission,
- * funding, settlement, liquidation fee, rebates, and fill appropriation).
+ * Realised loss is the signed sum of described trading ledger rows
+ * (commission, funding, settlement, liquidation fee, rebates, and fill
+ * appropriation). cashflow is a generic wallet credit or debit, and revert
+ * does not name the prior row. Those two make the guard unavailable. They
+ * are not counted as zero and they are not counted as trading loss.
+ * A row counts only when asset_symbol is the string INR for the selected
+ * INR wallet, or when its asset_id matches that wallet and it has no symbol.
+ * Any other asset, a non-string symbol, or a USD wallet makes the guard
+ * unavailable. USD amounts are not multiplied by 85.
  * External rows (deposits, withdrawals, transfers, bonuses) are not trading loss.
  * They still have to appear in the ledger so the wallet balance can be reconciled.
  *

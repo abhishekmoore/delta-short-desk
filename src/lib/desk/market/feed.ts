@@ -11,7 +11,13 @@ import type { RawTicker } from "../universe.ts";
  * Ticker frames use short keys. m is mark_price, s and sy are the symbol,
  * ts is microseconds. Heartbeat is {"type":"enable_heartbeat"} after connect.
  * The server sends {"type":"heartbeat"} about every 30s. Missed for 35s means
- * the socket is stale and must reconnect.
+ * the socket is stale and must reconnect. A socket that never opens is closed
+ * after the same 35s and reconnected.
+ *
+ * symbols ["all"] was probed on 2026-12-09. The server acknowledged it and
+ * sent heartbeats, but no ticker frame arrived in 20s. Named symbols did.
+ * This feed therefore subscribes to explicit symbols from the REST universe,
+ * not ["all"].
  */
 
 export const INDIA_PUBLIC_WS = "wss://public-socket.india.delta.exchange";
@@ -116,6 +122,7 @@ type FeedOptions = {
 export class IndiaMarketFeed {
   private socket: SocketLike | null = null;
   private attempt = 0;
+  private epoch = 0;
   private stopped = true;
   private cancelRetry: (() => void) | null = null;
   private cancelWatch: (() => void) | null = null;
@@ -124,15 +131,16 @@ export class IndiaMarketFeed {
   private lastHeartbeatAt: number | null = null;
   private lastError: string | null = null;
   private connecting = false;
+  private opened = false;
   private readonly url: string;
-  private readonly symbols: string[];
+  private symbols: string[];
   private readonly now: () => number;
   private readonly socketFactory: (url: string) => SocketLike;
   private readonly schedule: (fn: () => void, ms: number) => () => void;
 
   constructor(options: FeedOptions = {}) {
     this.url = options.url ?? INDIA_PUBLIC_WS;
-    this.symbols = options.symbols ?? ["all"];
+    this.symbols = [...(options.symbols ?? [])];
     this.now = options.now ?? Date.now;
     this.socketFactory =
       options.socketFactory ??
@@ -164,22 +172,26 @@ export class IndiaMarketFeed {
 
   stop(): void {
     this.stopped = true;
+    this.epoch += 1;
     this.cancelRetry?.();
     this.cancelRetry = null;
     this.cancelWatch?.();
     this.cancelWatch = null;
     this.connecting = false;
-    this.socket?.close();
+    this.opened = false;
+    const socket = this.socket;
     this.socket = null;
+    socket?.close();
   }
 
   status(now = this.now()): MarketFeedStatus {
     const last = Math.max(this.lastHeartbeatAt ?? 0, this.lastMessageAt ?? 0);
     const heartbeatStale = last > 0 && now - last > HEARTBEAT_STALE_MS;
+    const fresh = this.opened && [...this.ticks.values()].some((tick) => tickIsFresh(tick, now));
     let state: MarketFeedState = "down";
-    if (this.connecting) state = "connecting";
-    else if (this.socket && heartbeatStale) state = "stale";
-    else if (this.socket) state = "live";
+    if (this.socket && this.opened && heartbeatStale) state = "stale";
+    else if (this.socket && fresh) state = "live";
+    else if (this.socket || this.connecting) state = "connecting";
     return {
       state,
       url: this.url,
@@ -196,6 +208,28 @@ export class IndiaMarketFeed {
     return [...this.ticks.values()].filter((tick) => tickIsFresh(tick, now));
   }
 
+  setSymbols(next: string[]): void {
+    const symbols = [...new Set(next.map((symbol) => symbol.toUpperCase()).filter((symbol) => symbol.length > 0))].sort();
+    if (symbols.length === 0 || symbols.join("\n") === this.symbols.join("\n")) return;
+    const previous = this.symbols;
+    this.symbols = symbols;
+    if (!this.opened || !this.socket) return;
+    if (previous.length > 0) {
+      this.socket.send(
+        JSON.stringify({
+          type: "unsubscribe",
+          payload: { channels: [{ name: "ticker", symbols: previous }] },
+        }),
+      );
+    }
+    this.socket.send(
+      JSON.stringify({
+        type: "subscribe",
+        payload: { channels: [{ name: "ticker", symbols }] },
+      }),
+    );
+  }
+
   freshMark(symbol: string, now = this.now()): MarketTick | null {
     const tick = this.ticks.get(symbol.toUpperCase());
     if (!tick || !tickIsFresh(tick, now)) return null;
@@ -204,32 +238,51 @@ export class IndiaMarketFeed {
   }
 
   private connect(): void {
+    if (this.stopped) return;
+    this.epoch += 1;
+    const epoch = this.epoch;
     this.connecting = true;
+    this.opened = false;
+    const previous = this.socket;
+    this.socket = null;
+    if (previous) previous.close();
     let socket: SocketLike;
     try {
       socket = this.socketFactory(this.url);
     } catch (error) {
+      if (epoch !== this.epoch || this.stopped) return;
       this.connecting = false;
       this.lastError = error instanceof Error ? error.message : "Market socket failed to open.";
       this.scheduleReconnect();
       return;
     }
+    if (epoch !== this.epoch || this.stopped) {
+      socket.close();
+      return;
+    }
     this.socket = socket;
+    const current = () => epoch === this.epoch && this.socket === socket;
+    this.armWatchdog();
     socket.addEventListener("open", () => {
+      if (!current()) return;
       this.connecting = false;
+      this.opened = true;
       this.attempt = 0;
       this.lastError = null;
       this.lastMessageAt = this.now();
       socket.send(JSON.stringify({ type: "enable_heartbeat" }));
-      socket.send(
-        JSON.stringify({
-          type: "subscribe",
-          payload: { channels: [{ name: "ticker", symbols: this.symbols }] },
-        }),
-      );
+      if (this.symbols.length > 0) {
+        socket.send(
+          JSON.stringify({
+            type: "subscribe",
+            payload: { channels: [{ name: "ticker", symbols: this.symbols }] },
+          }),
+        );
+      }
       this.armWatchdog();
     });
     socket.addEventListener("message", (event) => {
+      if (!current()) return;
       this.lastMessageAt = this.now();
       this.armWatchdog();
       const parsed = parseTickerFrame(event.data);
@@ -238,11 +291,14 @@ export class IndiaMarketFeed {
       for (const tick of parsed.ticks) this.ticks.set(tick.symbol, tick);
     });
     socket.addEventListener("close", () => {
+      if (epoch !== this.epoch) return;
       this.connecting = false;
+      this.opened = false;
       if (this.socket === socket) this.socket = null;
       this.scheduleReconnect();
     });
     socket.addEventListener("error", () => {
+      if (epoch !== this.epoch) return;
       this.lastError = "Market socket error. REST tickers remain the fallback. No order was sent.";
     });
   }
@@ -254,8 +310,11 @@ export class IndiaMarketFeed {
       if (this.stopped || !this.socket) return;
       const now = this.now();
       const last = Math.max(this.lastHeartbeatAt ?? 0, this.lastMessageAt ?? 0);
-      if (last > 0 && now - last > HEARTBEAT_STALE_MS) {
-        this.lastError = "Market socket heartbeat is stale. Reconnecting. No order was sent.";
+      const silent = !this.opened || (last > 0 && now - last > HEARTBEAT_STALE_MS);
+      if (silent) {
+        this.lastError = this.opened
+          ? "Market socket heartbeat is stale. Reconnecting. No order was sent."
+          : "Market socket did not open. REST tickers remain the fallback. No order was sent.";
         this.socket.close();
         return;
       }
@@ -280,6 +339,10 @@ export function startIndiaMarketFeed(): IndiaMarketFeed {
   if (!active) active = new IndiaMarketFeed();
   active.start();
   return active;
+}
+
+export function setIndiaMarketSymbols(symbols: string[]): void {
+  active?.setSymbols(symbols);
 }
 
 export function stopIndiaMarketFeed(): void {

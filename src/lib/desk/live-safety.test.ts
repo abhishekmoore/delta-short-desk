@@ -130,7 +130,7 @@ function ok(result: unknown) {
 function tradingPage(amount: number) {
   return {
     success: true,
-    result: [{ transaction_type: "cashflow", amount: String(amount) }],
+    result: [{ transaction_type: "settlement", amount: String(amount), asset_symbol: "INR" }],
     meta: { after: null, before: null },
   };
 }

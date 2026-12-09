@@ -64,12 +64,15 @@ export function startDeskWorker(): void {
   });
   globalRef.__shortlineWorker = worker;
   const stop = () => {
-    stopIndiaMarketFeed();
-    worker.stop();
-    void whenLiveLockIdle().finally(async () => {
-      await releaseManagementAuthority();
-      await releaseWorkerLease(owner).catch(() => undefined);
-    });
+    try {
+      stopIndiaMarketFeed();
+    } finally {
+      worker.stop();
+      void whenLiveLockIdle().finally(async () => {
+        await releaseManagementAuthority();
+        await releaseWorkerLease(owner).catch(() => undefined);
+      });
+    }
   };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);

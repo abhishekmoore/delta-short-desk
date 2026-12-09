@@ -14,7 +14,7 @@ import {
 } from "./reconcile.ts";
 import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { DAILY_LOSS_FRACTION, TRIAL_LOSS_CAP_INR, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
-import { classifyLedger, parseTransactionPage, type LedgerRow } from "./ledger.ts";
+import { classifyLedger, parseTransactionPage, LOSS_GUARD_UNAVAILABLE, type LedgerRow } from "./ledger.ts";
 import { noteLossGuard } from "./guard-status.ts";
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
@@ -407,7 +407,12 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     complete: false,
     reason: "Wallet transaction history could not be read. The ₹500 loss guard is unavailable. No new entry.",
   };
-  try {
+  if (!wallet) {
+    ledger = {
+      complete: false,
+      reason: `Wallet asset is unknown, so transaction amounts were not treated as INR. ${LOSS_GUARD_UNAVAILABLE}`,
+    };
+  } else try {
     let after: string | null = null;
     let settled = false;
     for (let page = 0; page < 20; page += 1) {
@@ -425,7 +430,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       }
       ledgerRows.push(...parsed.rows);
       if (!parsed.after) {
-        const classified = classifyLedger(ledgerRows);
+        const classified = classifyLedger(ledgerRows, { asset: wallet.asset, assetId: wallet.assetId });
         ledger = classified.complete ? classified : { complete: false, reason: classified.reason };
         settled = true;
         break;

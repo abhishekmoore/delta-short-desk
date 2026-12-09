@@ -9,6 +9,8 @@ export type FuturesWallet = {
   total: number;
   nativeAvailable: number;
   userId: number;
+  /** Present only when the balance row included a numeric asset_id. */
+  assetId: number | null;
   unitNote: string;
 };
 
@@ -62,6 +64,8 @@ function fromRow(row: Row, asset: "INR" | "USD"): FuturesWallet | { error: strin
     return { error: `${asset} balance is missing or invalid. Trial loss cannot be measured.` };
   }
   if (!Number.isFinite(userId)) return { error: `${asset} wallet has no user id.` };
+  const assetIdRaw = row.asset_id == null || row.asset_id === "" ? Number.NaN : Number(row.asset_id);
+  const assetId = Number.isInteger(assetIdRaw) ? assetIdRaw : null;
   const scale = asset === "USD" ? DELTA_INDIA_INR_PER_USD : 1;
   const totalNative = nativeTotal;
   return {
@@ -70,6 +74,7 @@ function fromRow(row: Row, asset: "INR" | "USD"): FuturesWallet | { error: strin
     total: totalNative * scale,
     nativeAvailable: native,
     userId,
+    assetId,
     unitNote:
       asset === "INR"
         ? "INR available_balance is used as rupees. A USD row, if present, is not added."

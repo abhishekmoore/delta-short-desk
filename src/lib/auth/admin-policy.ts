@@ -426,10 +426,13 @@ export function toPublicHealth(input: {
     reasons.push("Live entries are off and no reason was recorded. Entries stay blocked.");
   }
   const commit = input.commit && /^[0-9a-f]{7,40}$/i.test(input.commit) ? input.commit : null;
+  if (input.liveTradingEnabled === true) {
+    reasons.push("LIVE_TRADING_ENABLED was ignored. Live trading stays off.");
+  }
   return {
     ok: input.ok,
     paper,
-    liveTradingEnabled: input.liveTradingEnabled === true,
+    liveTradingEnabled: false as const,
     liveMode: input.liveMode,
     liveEntries: input.liveEntries,
     execution,
