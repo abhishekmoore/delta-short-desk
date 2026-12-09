@@ -45,7 +45,7 @@ Workflow A is a separate graph node, `agent6-manage-open-shorts`. It uses `manag
 
 ## 4. Two market-data paths
 
-`fetchTickers` loads `GET {DELTA_API_BASE}/v2/tickers` once per cycle (12s timeout, two retries).
+`fetchTickers` loads `GET {DELTA_API_BASE}/v2/tickers` once per cycle (12s timeout, two retries). The worker also opens the public India market socket `wss://public-socket.india.delta.exchange`, channel `ticker`, with heartbeats. It subscribes to the perpetual symbols from that REST response. `symbols: ["all"]` acknowledges and heartbeats, but a 20s probe received no ticker frame, so it is not used. Fresh socket marks overlay the REST rows. If REST throws and the socket still has fresh marks, those marks are the fallback for open-position management. The socket never places an order. A stale or down socket leaves execution on REST and blocks new entries when the book is not fresh.
 
 Discovery (`selectUniverse` in `src/lib/desk/universe.ts`) keeps a contract only when all of these hold:
 
@@ -186,6 +186,7 @@ A restarted process calls `loadBook` against that directory or Postgres. The int
 `src/lib/desk/delta.ts`
 
 - `fetchTickers`: `GET /v2/tickers`
+- Public market socket: `wss://public-socket.india.delta.exchange`, subscribe `{type:"subscribe", payload:{channels:[{name:"ticker", symbols:[...] }]}}` with the perpetual symbols from REST, not `["all"]`. No API key. Heartbeat every ~30s. Silence past 35s reconnects. A socket that does not open within 35s is closed and retried. This is market data only.
 - `fetchProducts`: `GET /v2/products?contract_types=perpetual_futures&states=live`
 - `fetchCandles`: `GET /v2/history/candles?resolution=15m|1h|4h`
 
@@ -209,7 +210,7 @@ The paper book labels an open row `paper` and an unverified row `unverified`; it
 - last successful management is missing or older than that same budget
 - any open short is `UNVERIFIED`
 
-`GET /api/health` returns 200 or 503 with `paper: true`, `liveTradingEnabled: false`, the reasons, and the runtime. A database throw is 503.
+`GET /api/health` returns 200 or 503. `paper` is true only when the trial gate is in paper execution. `liveMode` can be `LIVE` while `paper` is false and `liveTradingEnabled` is still the resolved lock (`resolveConfig` ignores `LIVE_TRADING_ENABLED=true`). `liveEntries: false` with `liveMode: LIVE` always includes a reason. The body also reports socket state, loss-guard availability, kill, trial phase, and `SHORTLINE_COMMIT` when that value is a git SHA. It does not include the worker owner, keys, or wallet. A database throw is 503.
 
 `buildView` sets `health.halt` only from `account.halted`. A discovery failure or a thin universe sets `entriesBlocked` and does not halt the account. `readDesk` recomputes operational health from the current runtime so a stale snapshot cannot keep reporting a dead worker as healthy.
 
@@ -234,7 +235,7 @@ A Vercel serverless isolate will not keep the interval or an on-disk PGLite dire
 
 ## Live execution subsystem
 
-The live path is separate from paper orchestration and is gated by `DESK_LIVE_UNLOCK`, a database-backed one-hour trial, a worker lease epoch, and the locked management-token directory. `src/lib/desk/live/session.ts` reconciles positions and open orders before any mutation. It sizes isolated shorts from 5% of available INR margin, then constrains quantity by the per-trade planned-loss cap, trial loss budget, exchange leverage cap, fees, funding, and reserve. The default configured leverage is 3x and the hard maximum is 5x; the exchange's own initial-margin cap can lower it. Protective orders must be exchange-confirmed for the filled size. Timeouts are reconciled before any retry. KILL LIVE blocks entries and uses reduce-only limit exits; RETURN TO PAPER requires confirmed flat positions and an empty order book. See `deploy/OPERATIONS.md` for operator procedures and limitations.
+The live path is separate from paper orchestration and is gated by `DESK_LIVE_UNLOCK`, a database-backed one-hour trial, a worker lease epoch, and the locked management-token directory. `src/lib/desk/live/risk-policy.ts` is the only place live risk numbers are accepted. A missing key is a refusal, not a permissive default. `src/lib/desk/live/session.ts` reconciles positions and open orders before any mutation. It sizes isolated shorts from the configured margin fraction, then constrains quantity by the per-trade planned-loss fraction, the tighter of the configured daily loss and drawdown, the exchange leverage cap, fees, funding, and the configured reserve. Hard ceilings remain 5x leverage, 2x outage leverage, 5% margin, 1.2% per trade, 20% reserve, one live position, 12% drawdown, and three consecutive losses. Configuring the policy does not enable live entries. `resolveConfig` still forces `liveTradingEnabled` false. Outage management does not open entries. If the policy is missing it uses the outage ceiling of 2 and does not invent a loss-flatten number; stops are still restored. Paper risk is separate: max leverage 3, max 2 positions, 40% margin utilisation, 1.2% per trade, 12% halt drawdown, $10,000 starting equity. Expiry and kill stop new entries and keep managing an open short; expiry does not flatten and does not return to paper. Protective orders must be exchange-confirmed for the filled size. Timeouts are reconciled before any retry. KILL LIVE blocks entries and uses reduce-only limit exits; RETURN TO PAPER requires confirmed flat positions and an empty order book. See `deploy/OPERATIONS.md` for operator procedures and limitations.
 
 ## Known limits
 

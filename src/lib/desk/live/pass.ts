@@ -3,8 +3,9 @@ import { feeBpsFromSpec, indexSpecs } from "../specs.ts";
 import type { DeskView } from "../types.ts";
 import { assessTrial, type TrialRow } from "./gate.ts";
 import { createDeltaExchange } from "./http.ts";
-import { auditLive, loadLastAudit, loadTrial } from "./persist.ts";
+import { auditLive, loadLastAudit, loadRecentCloseLosses, loadTrial } from "./persist.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
+import { countConsecutiveLosingCloses, readRiskPolicy, type LiveRiskPolicy } from "./risk-policy.ts";
 import { entryAllowed } from "./safety.ts";
 import { runLiveSession, type LiveExchange, type LiveIntent, type LiveReport } from "./session.ts";
 import { currentLeaseEpoch, gateLivePost, renewAdminLease } from "./authority.ts";
@@ -23,6 +24,8 @@ export type LivePassDeps = {
   auditLive: typeof auditLive;
   createExchange: typeof createDeltaExchange;
   run: (exchange: LiveExchange, intent: LiveIntent) => Promise<LiveReport>;
+  loadRecentCloseLosses: typeof loadRecentCloseLosses;
+  readPolicy: (env: Record<string, string | undefined>) => ReturnType<typeof readRiskPolicy>;
 };
 
 /**
@@ -64,8 +67,10 @@ export async function maybeRunLive(
   }
   const marketOk = marketError == null;
   const bySymbol = new Map(tickers.map((row) => [String(row.symbol ?? "").toUpperCase(), row]));
-  const cap = num(process.env.LIVE_MAX_LEVERAGE) || 3;
-  const specs = marketOk ? indexSpecs(products, cap) : new Map();
+  const policyResult = (deps?.readPolicy ?? readRiskPolicy)(process.env);
+  const policy: LiveRiskPolicy | null = policyResult.ok ? policyResult.policy : null;
+  const catalogCap = policy?.leverageCap ?? 1;
+  const specs = marketOk ? indexSpecs(products, catalogCap) : new Map();
   const proposal = input.view.proposal;
   const last = await loadAudit("live-pass").catch(() => null);
   const heldSymbol = typeof last?.payload.positionSymbol === "string" ? last.payload.positionSymbol : null;
@@ -84,6 +89,20 @@ export async function maybeRunLive(
     proposalReady,
     riskApproved: approved && proposal?.action === "ENTER_SHORT",
   });
+  let consecutiveLosingCloses: number | null = null;
+  if (policy) {
+    try {
+      const loadCloses = deps?.loadRecentCloseLosses ?? loadRecentCloseLosses;
+      const loaded = await loadCloses();
+      if (!loaded.known) consecutiveLosingCloses = null;
+      else {
+        const streak = countConsecutiveLosingCloses(loaded.closes);
+        consecutiveLosingCloses = streak.known ? streak.streak : null;
+      }
+    } catch {
+      consecutiveLosingCloses = null;
+    }
+  }
   const feeBps = proposal?.feeBps ?? feeBpsFromSpec(spec, 5);
   const intent: LiveIntent = {
     apiBase: INDIA_API_ORIGIN,
@@ -118,7 +137,7 @@ export async function maybeRunLive(
       : spec?.contractValue ?? proposal?.contractValue ?? null,
     initialMargin: spec?.initialMargin ?? null,
     exchangeLeverageCap: proposal?.maxExchangeLeverage ?? spec?.maxExchangeLeverage ?? 1,
-    configuredLeverageCap: cap,
+    configuredLeverageCap: policy?.leverageCap ?? 0,
     feeRate: feeBps / 10_000,
     fundingRate: Math.max(0, num(ticker?.funding_rate)),
     slippageBps: proposal?.slippageBps ?? 5,
@@ -126,6 +145,8 @@ export async function maybeRunLive(
     maxQty: spec?.positionSizeLimit ?? proposal?.positionSizeLimit ?? null,
     riskApproved: allowEntry,
     riskApprovedQty: risk?.approvedQty ?? 0,
+    riskPolicy: policy,
+    consecutiveLosingCloses,
     trialExpired: input.now >= input.trial.expiresAt,
     killLatched: async () => {
       const row = await loadTrial();

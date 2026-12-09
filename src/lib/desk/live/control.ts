@@ -11,6 +11,7 @@ import { loadRuntime } from "../store.ts";
 import type { Sql } from "@/lib/db";
 import { resolveConfig } from "../types.ts";
 import { liveRiskSnapshot } from "./size.ts";
+import { readRiskPolicy, type LiveRiskPolicy } from "./risk-policy.ts";
 import { peekDeskMonitor, renewAdminLease, setDeskMonitor, currentLeaseEpoch } from "./authority.ts";
 import { runOutageManagement } from "./outage.ts";
 import { applyTrial, type ManagementToken } from "./token.ts";
@@ -182,6 +183,11 @@ type ArmIo = {
   writeManagementToken?: (dir: string, token: ManagementToken) => Promise<boolean>;
   /** Production omits this. Tests pass the PostgreSQL handle used for the atomic transition. */
   sql?: Sql;
+  /**
+   * Test seam. Production reads process.env through readRiskPolicy.
+   * A missing policy refuses the arm. It does not insert a loss cap.
+   */
+  riskPolicy?: LiveRiskPolicy | null;
 };
 
 function refuseArmed(existing: TrialRow | null, now: number): void {
@@ -234,6 +240,15 @@ function requireAdminLease(): LeaseExpectation {
   return { owner, epoch, ttlMs };
 }
 
+function armPolicy(io?: ArmIo): LiveRiskPolicy | { error: string } {
+  if (io && Object.prototype.hasOwnProperty.call(io, "riskPolicy")) {
+    return io.riskPolicy ?? { error: "Risk policy is not configured. Nothing was sent." };
+  }
+  const read = readRiskPolicy(process.env);
+  if (!read.ok) return { error: "Risk policy is not configured. Nothing was sent." };
+  return read.policy;
+}
+
 /** Manual only. Process start loads a saved trial if one exists. It never creates one. */
 export async function armLiveTrial(confirm: string, now = Date.now(), io?: ArmIo): Promise<LivePanel> {
   if (confirm !== ARM_PHRASE) throw new Error("Type ARM LIVE TRIAL to arm. Nothing was sent.");
@@ -262,7 +277,9 @@ async function armLiveTrialLocked(now: number, apiKey: string, apiSecret: string
   if (!probe.suitable || probe.walletAvailableInr == null) {
     throw new Error(`${probe.reason} Nothing was sent.`);
   }
-  const risk = liveRiskSnapshot({ availableInr: probe.walletAvailableInr, totalInr: probe.walletTotalInr });
+  const policy = armPolicy(io);
+  if ("error" in policy) throw new Error(policy.error);
+  const risk = liveRiskSnapshot({ availableInr: probe.walletAvailableInr, totalInr: probe.walletTotalInr, policy });
   if ("error" in risk) throw new Error(risk.error);
   await assertAdminLease(renew);
   const current = await load();
@@ -296,7 +313,9 @@ async function armLiveTrialAtomic(now: number, apiKey: string, apiSecret: string
   if (!probe.suitable || probe.walletAvailableInr == null) {
     throw new Error(`${probe.reason} Nothing was sent.`);
   }
-  const risk = liveRiskSnapshot({ availableInr: probe.walletAvailableInr, totalInr: probe.walletTotalInr });
+  const policy = armPolicy(io);
+  if ("error" in policy) throw new Error(policy.error);
+  const risk = liveRiskSnapshot({ availableInr: probe.walletAvailableInr, totalInr: probe.walletTotalInr, policy });
   if ("error" in risk) throw new Error(risk.error);
   const lease = requireAdminLease();
   const trial: TrialRow = {

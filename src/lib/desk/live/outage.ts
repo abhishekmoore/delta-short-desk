@@ -5,6 +5,7 @@ import { bindConfirmedShort, markConfirmedFlat, stopIntentBinds, type Management
 import { decideManagement, classifyClientLookup, type OrderView, type PositionView } from "./outage-policy.ts";
 import { managementIntegrityOk, managementLockHeld, readManagementToken, stateDirFromEnv, writeManagementToken } from "./token-store.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
+import { HARD_OUTAGE_LEVERAGE_CEILING, readRiskPolicy } from "./risk-policy.ts";
 import { stableStopClientId } from "./orders.ts";
 
 export type OutageCycleResult = {
@@ -240,6 +241,7 @@ function managementIntent(token: ManagementToken, now: number, kill: boolean, da
       : null;
   const stop =
     token.stopIntent && fresh && stopIntentBinds(token, token.stopIntent, fresh, now) ? token.stopIntent.stopPriceUsd : null;
+  const policy = readRiskPolicy(process.env);
   return {
     apiBase: INDIA_API_ORIGIN,
     now,
@@ -267,7 +269,7 @@ function managementIntent(token: ManagementToken, now: number, kill: boolean, da
     contractValue: null,
     initialMargin: null,
     exchangeLeverageCap: 1,
-    configuredLeverageCap: 2,
+    configuredLeverageCap: policy.ok ? policy.policy.outageLeverageCap : HARD_OUTAGE_LEVERAGE_CEILING,
     feeRate: 0,
     fundingRate: 0,
     slippageBps: 5,
@@ -275,6 +277,8 @@ function managementIntent(token: ManagementToken, now: number, kill: boolean, da
     maxQty: null,
     riskApproved: false,
     riskApprovedQty: 0,
+    riskPolicy: policy.ok ? policy.policy : null,
+    consecutiveLosingCloses: null,
     onMissingStop: "manual",
     shortGeneration: token.shortGeneration,
     authorizePost: (post) =>

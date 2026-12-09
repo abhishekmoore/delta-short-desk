@@ -10,7 +10,8 @@ import { probeAccount } from "./live/probe.ts";
 import { liveProductAllowed } from "./live/product.ts";
 import { reconcile, stopCoversPosition } from "./live/reconcile.ts";
 import { signaturePreimage, signDelta, redact } from "./live/sign.ts";
-import { TRIAL_LOSS_CAP_INR, liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
+import { liveLeverage, marginBudget, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./live/size.ts";
+import { testingRiskPolicy, testingSizingLimits } from "./live/testing-policy.ts";
 import { marginModeFromSubaccounts } from "./live/margin.ts";
 import { KILL_ATTEMPTS, runLiveSession, type LiveCall, type LiveIntent } from "./live/session.ts";
 import { selectInrFuturesWallet } from "./live/wallet.ts";
@@ -87,6 +88,8 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     maxQty: null,
     riskApproved: true,
     riskApprovedQty: 10_000,
+    riskPolicy: testingRiskPolicy(500, 85),
+    consecutiveLosingCloses: 0,
     shortGeneration: 1,
     ...patch,
   };
@@ -181,7 +184,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   if ("error" in wallet) return;
   assert.equal(wallet.available, 100_000);
   assert.equal(wallet.asset, "INR");
-  const usdOnly = selectInrFuturesWallet([{ asset_symbol: "USD", available_balance: "100", balance: "100", user_id: 7 }]);
+  const usdOnly = selectInrFuturesWallet([{ asset_symbol: "USD", available_balance: "100", balance: "100", user_id: 7 }], 85);
   assert.ok(!("error" in usdOnly));
   if ("error" in usdOnly) return;
   assert.equal(usdOnly.available, 8_500);
@@ -190,10 +193,12 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in duplicate && duplicate.error.includes("More than one"), true);
   const empty = selectInrFuturesWallet([{ ...walletRow, available_balance: "0" }]);
   assert.equal("error" in empty && empty.error.includes("zero"), true);
+  const unconverted = selectInrFuturesWallet([{ asset_symbol: "USD", available_balance: "100", balance: "100", user_id: 7 }]);
+  assert.equal("error" in unconverted, true);
   const inrZeroUsdFallback = selectInrFuturesWallet([
     { ...walletRow, available_balance: "0", balance: "0" },
     { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
-  ]);
+  ], 85);
   assert.ok(!("error" in inrZeroUsdFallback));
   if (!("error" in inrZeroUsdFallback)) {
     assert.equal(inrZeroUsdFallback.asset, "USD");
@@ -204,7 +209,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   const invalidInrUsdFallback = selectInrFuturesWallet([
     { ...walletRow, available_balance: "not-a-number", balance: "0" },
     { asset_symbol: "USD", available_balance: "98.09", balance: "98.09", user_id: 42 },
-  ]);
+  ], 85);
   assert.ok(!("error" in invalidInrUsdFallback));
   if (!("error" in invalidInrUsdFallback)) assert.equal(invalidInrUsdFallback.available, 8337.65);
   const missingTotal = selectInrFuturesWallet([{ ...walletRow, balance: undefined }]);
@@ -213,9 +218,13 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   assert.equal("error" in invalidTotal && invalidTotal.error.includes("balance is missing or invalid"), true);
   const nullTotal = selectInrFuturesWallet([{ ...walletRow, balance: null }]);
   assert.equal("error" in nullTotal && nullTotal.error.includes("balance is missing or invalid"), true);
-  assert.equal(liveLeverage({ configuredCap: 50, exchangeCap: 100 }), 5);
-  assert.equal(liveLeverage({ configuredCap: 3, exchangeCap: 100 }), 3);
-  assert.equal(marginBudget(10_000), 500);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 50, exchangeCap: 100 }), null);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 5, exchangeCap: 100 }), 5);
+  assert.equal(liveLeverage({
+    ceiling: 5, configuredCap: 3, exchangeCap: 100 }), 3);
+  assert.equal(marginBudget(10_000, 0.05), 500);
 
   const cases = [
     { available: 10_000, qty: 1, margin: 425, notional: 850, loss: 85.935 },
@@ -224,6 +233,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
   ];
   for (const row of cases) {
     const sized = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
       availableInr: row.available,
       armedAvailableInr: row.available,
       remainingTrialInr: 10_000,
@@ -248,6 +258,7 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     assert.ok(sized.plannedLossInr < sized.marginInr);
   }
   const btc = sizeIsolatedShort({
+    limits: testingSizingLimits(85),
     availableInr: 10_000,
     armedAvailableInr: 10_000,
     remainingTrialInr: 10_000,
@@ -262,20 +273,49 @@ test("fixed 85 INR per USD sizes margin separately from planned loss", () => {
     riskApprovedQty: 10_000,
   });
   assert.equal("error" in btc, true);
-  const dropped = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 96_000, openPnlInr: 0 });
-  assert.equal(TRIAL_LOSS_CAP_INR, 500);
+  const tied = (tradingInr: number) => ({ complete: true as const, tradingInr, externalInr: 0, signedSumInr: tradingInr });
+  const dropped = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
+    armedAvailableInr: 100_000,
+    armedTotalInr: 100_000,
+    currentTotalInr: 96_000,
+    openPnlInr: 0,
+    ledger: tied(-4_000),
+  });
   assert.equal(dropped.measured, true);
   if (dropped.measured) {
     assert.equal(dropped.breached, true);
     assert.equal(dropped.lossInr, 4_000);
     assert.equal(dropped.limitInr, 500);
   }
-  const unchanged = measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: 100_000, currentTotalInr: 100_000, openPnlInr: 0 });
+  const unchanged = measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
+    armedAvailableInr: 100_000,
+    armedTotalInr: 100_000,
+    currentTotalInr: 100_000,
+    openPnlInr: 0,
+    ledger: tied(0),
+  });
   assert.equal(unchanged.measured, true);
   if (unchanged.measured) assert.equal(unchanged.breached, false);
-  assert.equal(measureDailyLoss({ armedAvailableInr: 100_000, armedTotalInr: null, currentTotalInr: 100_000, openPnlInr: 0 }).measured, false);
-  assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
-  assert.equal(vanillaOpenPnlInr({ size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
+  assert.equal(
+    measureDailyLoss({
+    dailyLossInr: 500,
+    drawdownLossInr: 10_000_000,
+      armedAvailableInr: 100_000,
+      armedTotalInr: null,
+      currentTotalInr: 100_000,
+      openPnlInr: 0,
+      ledger: tied(0),
+    }).measured,
+    false,
+  );
+  assert.equal(vanillaOpenPnlInr({
+    inrPerUsd: 85, size: -1, contractValue: 1, entryUsd: 10, markUsd: 11 }), -85);
+  assert.equal(vanillaOpenPnlInr({
+    inrPerUsd: 85, size: -1, contractValue: null, entryUsd: 10, markUsd: 11 }), null);
   const mode = marginModeFromSubaccounts([{ id: "42", margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined);
   assert.equal("marginMode" in mode && mode.marginMode, "isolated");
   assert.equal("error" in marginModeFromSubaccounts([{ id: 7, margin_mode: "isolated" }], 42, { success: true, result: { user_id: 42 } }, undefined), true);
@@ -381,7 +421,7 @@ test("open loss still triggers the fixed cap when external cashflows make wallet
   let exposureReads = 0;
   const book = scripted((call) => {
     if (call.path === "/v2/wallet/transactions") {
-      return { success: true, result: [{ transaction_type: "deposit", amount: "5000" }], meta: { after: null, before: null } };
+      return { success: true, result: [{ transaction_type: "deposit", amount: "5000", asset_symbol: "INR" }], meta: { after: null, before: null } };
     }
     if (call.path === "/v2/positions/margined") return [{ ...shortRow, mark_price: "102" }];
     if (call.path === "/v2/orders") return [pendingStop(4)];
@@ -396,7 +436,7 @@ test("open loss still triggers the fixed cap when external cashflows make wallet
   });
   const report = await runLiveSession(book.exchange, intent());
   assert.equal(report.status, "flattened", report.error ?? report.alert ?? "no report details");
-  assert.match(report.error ?? "", /mark loss alone reached the fixed 500 INR trial cap/);
+  assert.match(report.error ?? "", /configured loss limit of 500\.00 INR/);
   assert.equal(book.calls.some((call) => call.body?.reduce_only === "true"), true);
   assert.equal(book.calls.some((call) => call.body?.side === "sell"), false);
 });
@@ -433,14 +473,15 @@ test("live management refreshes position size, entry and mark before measuring r
 test("external wallet cashflows and incomplete transaction history block trial entries", async () => {
   const external = scripted((call) => {
     if (call.path === "/v2/wallet/transactions") {
-      return { success: true, result: [{ transaction_type: "deposit", amount: "1000" }], meta: { after: null, before: null } };
+      return { success: true, result: [{ transaction_type: "deposit", amount: "1000", asset_symbol: "INR" }], meta: { after: null, before: null } };
     }
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
     return undefined;
   });
   const deposit = await runLiveSession(external.exchange, intent());
   assert.equal(deposit.status, "blocked");
-  assert.match(deposit.error ?? "", /External or unknown wallet cashflow/);
+  assert.match(deposit.error ?? "", /does not match the ledger/);
+  assert.match(deposit.error ?? "", /loss guard is unavailable/);
   assert.equal(external.calls.some((call) => call.method !== "GET"), false);
   const txRead = external.calls.find((call) => call.path === "/v2/wallet/transactions");
   assert.match(txRead?.query ?? "", /start_time=1700000000000000/);
@@ -454,8 +495,62 @@ test("external wallet cashflows and incomplete transaction history block trial e
   });
   const incomplete = await runLiveSession(paginated.exchange, intent());
   assert.equal(incomplete.status, "blocked");
-  assert.match(incomplete.error ?? "", /unreadable or paginated/);
+  assert.match(incomplete.error ?? "", /paginated/);
   assert.equal(paginated.calls.some((call) => call.method !== "GET"), false);
+
+  const unknown = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "not_a_real_type", amount: "1", asset_symbol: "INR" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const unknownType = await runLiveSession(unknown.exchange, intent());
+  assert.equal(unknownType.status, "blocked");
+  assert.match(unknownType.error ?? "", /Unknown wallet transaction type/);
+  assert.match(unknownType.error ?? "", /not ignored/);
+  assert.equal(unknown.calls.some((call) => call.method !== "GET"), false);
+
+  const reconciled = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "251000" }];
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "deposit", amount: "1000", asset_symbol: "INR" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const funded = await runLiveSession(reconciled.exchange, intent({ entriesAllowed: false }));
+  assert.equal(funded.status, "entries-blocked");
+  assert.equal(funded.walletLossInr, 0);
+  assert.doesNotMatch(funded.error ?? "", /Unknown wallet transaction/);
+  assert.equal(reconciled.calls.some((call) => call.method === "POST"), false);
+
+  const generic = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "249500" }];
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "cashflow", amount: "-500", asset_symbol: "INR" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const genericLoss = await runLiveSession(generic.exchange, intent());
+  assert.equal(genericLoss.status, "blocked");
+  assert.match(genericLoss.error ?? "", /cashflow/);
+  assert.match(genericLoss.error ?? "", /not counted and not ignored/);
+  assert.equal(generic.calls.some((call) => call.method === "POST"), false);
+
+  const foreign = scripted((call) => {
+    if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "249400" }];
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "settlement", amount: "-600", asset_symbol: "USD" }], meta: { after: null, before: null } };
+    }
+    if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
+    return undefined;
+  });
+  const foreignLoss = await runLiveSession(foreign.exchange, intent());
+  assert.equal(foreignLoss.status, "blocked");
+  assert.match(foreignLoss.error ?? "", /not the selected INR wallet/);
+  assert.equal(foreign.calls.some((call) => call.method === "POST"), false);
 });
 
 test("a rejected proposal and a non-isolated account never reach the order endpoint", async () => {
@@ -688,6 +783,8 @@ test("startup reconciliation refuses a new entry while a short is already open",
         realizedPnl: 0,
         unrealizedPnl: 0,
         realizedFunding: 0,
+        quotingAsset: "USD",
+        settlingAsset: "USD",
         markPrice: 11,
         contractValue: 1,
       },
@@ -873,6 +970,9 @@ test("trial loss uses computed open mark PnL, not unlabeled API pnl fields, and 
   assert.equal(blind.calls.some((call) => call.path === "/v2/profile"), false);
 
   const rich = scripted((call) => {
+    if (call.path === "/v2/wallet/transactions") {
+      return { success: true, result: [{ transaction_type: "settlement", amount: "-4000", asset_symbol: "INR" }], meta: { after: null, before: null } };
+    }
     if (call.path === "/v2/wallet/balances") return [{ ...walletRow, balance: "96000", available_balance: "96000" }];
     if (call.path === "/v2/positions/margined" || call.path === "/v2/orders") return [];
     return undefined;

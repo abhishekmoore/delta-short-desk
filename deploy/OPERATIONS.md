@@ -16,11 +16,12 @@ Create a Delta Exchange India key with read and trade only. Do not enable withdr
 DESK_LIVE_UNLOCK=I_UNDERSTAND_LIVE_RISK
 DELTA_API_KEY=
 DELTA_API_SECRET=
-LIVE_MAX_LEVERAGE=3
 DELTA_API_BASE=https://api.india.delta.exchange
 # Set to isolated only after manually confirming Isolated in Delta India UI
 DELTA_MARGIN_MODE_MANUAL_CONFIRMATION=isolated
 ```
+
+Live entries also require every `SHORTLINE_*` risk key. A missing key is a refusal. None of those keys has a default, and none of them turns live entries on by itself.
 
 `LIVE_TRADING_ENABLED=true` does not enable orders. The dashboard phrase `ARM LIVE TRIAL` only reads the account. It stores the INR available balance and the INR wallet total. The account identity must match between `GET /v2/wallet/balances` and `GET /v2/users/trading_preferences`. Delta documents `GET /v2/sub_accounts` as listing sub-accounts of the parent; an empty list is valid for a main account with no sub-accounts. For a matching sub-account row, its API `margin_mode` is used. For a main account with an empty list, Delta does not document a read-only endpoint returning its own margin mode, so the operator must set `DELTA_MARGIN_MODE_MANUAL_CONFIRMATION=isolated` only after checking Isolated in the Delta India UI. This is a manual attestation, not an API verification; re-check and update it whenever margin mode is changed. The book must also be flat. It does not place an order and it does not call `PUT /v2/users/margin_mode`. Process start never arms a trial. The next worker cycle is the first moment an order can be sent, and only if the risk engine approved a short.
 
@@ -52,17 +53,42 @@ The desk button **Check account** sends authenticated GETs only: wallet, `GET /v
 
 ## INR and loss
 
-The platform rate is fixed at 1 USD = 85 INR. An INR wallet row is used as rupees. A USD-only row is multiplied by 85. The two are not added.
+`SHORTLINE_INR_PER_USD` is the operator's conversion. It is not a live FX print. Live sizing does not import the guide example of 85. An INR wallet row is used as rupees. A USD-only row is converted only when that configured rate is present and no greater than 1000. It is not multiplied by a hardcoded 85. The two rows are not added. If the rate is missing, the USD row is refused.
 
-The trial gate is a fixed ₹500 drop in the INR wallet `balance` captured at arm time. It does not scale with wallet size and it is not 3% of the wallet. Reaching ₹500 blocks new entries and starts the existing reduce-only exit. That exit is not assumed to succeed. A stop can gap, a reduce-only close can be rejected, and an unreadable or truncated order book sends no close, so the loss can exceed ₹500. Position `realized_pnl` and `unrealized_pnl` are not used, because the position schema does not state their unit. If the wallet total was not stored at arm time, new entries stay off. An open short can also raise an alert from the vanilla formula `signed size * contract value * (mark - entry) * 85` when mark and contract value are present. That alert uses 3% of armed available INR. It does not force-close, and a missing mark is reported as unmeasured instead of being filled in from the API pnl fields.
+The configured loss limit is not a wallet-balance drop and it is not a maximum loss. Realised trading loss is `max(0, −sum of described trading-ledger amounts)` since arm. Those types, from the India swagger descriptions, are `commission`, `funding`, `settlement`, `liquidation_fee`, `commission_rebate`, `trading_credits_paid`, `trading_fee_credits_paid_liquidation_fee`, and `fill_appropriation`. `cashflow` is only "Generic cash credit or debit on the wallet". `revert` does not name the transaction it reverses. Either one makes the guard unavailable. The amount is not counted as trading loss and it is not ignored. Deposits, withdrawals, transfers, bonuses, and the other specifically described non-trading types are external. They are not trading loss, but they must appear in the ledger. Any type that is not in the published enum, a non-numeric amount, a rejected page, or a book still paginated after 20 pages also makes the guard unavailable. A transaction is counted only when `asset_symbol` is the string of the selected INR wallet, or when it has no symbol and its `asset_id` equals that wallet's id. A missing wallet, a non-string `asset_symbol`, a different asset, or a USD-display wallet makes the guard unavailable. USD transaction amounts are not multiplied by the configured rate. New entries stop. The desk does not pretend the cap is active.
+
+Open loss is `max(0, −signed_size × contract_value × (mark − entry) × configured INR per USD)`. Fees and funding are ledger rows, not a second copy inside that formula. Wallet `balance` is not added. It is a reconciliation check: the change in wallet total since arm must match the signed sum of every ledger row within 0.01 INR. If it does not, the balance may already include unrealized PnL, or a row is missing, so the guard is unavailable instead of double-counting. The one exception is an open mark loss that is already at or past the configured limit. That lower bound still starts the existing reduce-only exit (`source: open-mark`). Position `realized_pnl` and `unrealized_pnl` are not used. The swagger does not state their unit. They are not treated as zero.
+
+The limit is the tighter of `SHORTLINE_DAILY_LOSS_INR` and armed available INR times `SHORTLINE_MAX_DRAWDOWN_FRAC`. Both are required. If either is missing, there is no flatten number and new entries are blocked. Reaching a measured limit blocks new entries and starts that reduce-only exit. A stop can gap, a close can be rejected, and an unreadable or truncated order book sends no close, so the loss can exceed the configured limit. Flat is claimed only after a fresh `GET /v2/positions` shows size 0. A POST body is not a close. A separate open-mark alert at `SHORTLINE_OPEN_MARK_ALERT_FRAC` of armed available INR does not force-close. Consecutive losing closes block the next entry. They do not flatten by themselves. A null close amount makes that streak unavailable.
+
+## Which risk number applies
+
+These ceilings were not raised. A missing key is not replaced with the ceiling. A value above the ceiling is refused, not clamped.
+
+| Path | Control | Ceiling |
+| --- | --- | --- |
+| Live leverage | `SHORTLINE_LEVERAGE_CAP` | Integer 1 to 5. No silent default of 3. |
+| Outage management | `SHORTLINE_OUTAGE_LEVERAGE_CAP` | Integer 1 to 2, and not above the live cap. If the policy is missing, outage management uses 2 and entries stay off. |
+| Isolated margin | `SHORTLINE_MARGIN_FRACTION` | At most 5% of current available INR. |
+| Reserve | `SHORTLINE_RESERVE_FRACTION` | At least 20% of available INR must remain, and the fraction must be below 1. |
+| Per-trade planned loss | `SHORTLINE_PER_TRADE_RISK_FRAC` | At most 1.2% of armed available INR. |
+| Daily loss | `SHORTLINE_DAILY_LOSS_INR` | Finite and above zero. No numeric default. |
+| Drawdown | `SHORTLINE_MAX_DRAWDOWN_FRAC` | At most 12% of armed available INR. The flatten uses the tighter of this amount and the daily loss. |
+| Open positions, live | `SHORTLINE_MAX_LIVE_POSITIONS` | Integer 1. A new entry is refused while any position is open. |
+| Consecutive losses | `SHORTLINE_MAX_CONSECUTIVE_LOSSES` | Integer 1 to 3. Blocks entries only. |
+| INR per USD | `SHORTLINE_INR_PER_USD` | Finite, above zero, and at most 1000. Not a live FX print. |
+| Open-mark alert | `SHORTLINE_OPEN_MARK_ALERT_FRAC` | At most 3% of armed available. Does not force-close. |
+| Paper book | `DEFAULT_CONFIG` | max leverage 3, max 2 positions, 40% margin utilisation, 1.2% per trade, 12% halt drawdown, $10,000 start. Not used to fill a missing live key. |
+| Trial length | `TRIAL_MS` | One hour. Expiry blocks entries and still manages an open short. It does not flatten and it does not return to paper. |
+| Kill | `KILL LIVE` | Entries off. Open shorts are reduce-only closed only after `GET /v2/positions` confirms size 0. |
+
+## Health
+
+`GET /api/health`. `liveTradingEnabled` is `resolveConfig().liveTradingEnabled`, which stays `false` even if `LIVE_TRADING_ENABLED=true`. `paper` is true only for paper execution. `liveMode` is `PAPER` or `LIVE`. `liveEntries` is true only inside an armed, unlocked, unkilled hour. A live mode with entries off always has a reason. `marketData` is the public socket state (`down`, `connecting`, `live`, `stale`). `lossGuard` is `active`, `unavailable`, or `unknown`. `ok: false` is HTTP 503. `commit` is set only when `SHORTLINE_COMMIT` is a 7–40 character hex SHA. The payload does not include the worker owner, API keys, wallet balances, or the admin password.
 
 ## systemd
 
 `deploy/shortline.service` runs `node .output/server/index.mjs`, restarts on failure, and reads `/etc/shortline.env`. Follow [CHECKLIST.md](CHECKLIST.md). Do not use `npm run build` for the VPS process. That preset is Vercel. The VPS build is `npm run build:vps`.
-
-## Health
-
-`GET /api/health`. `liveTradingEnabled` stays `false` (the paper lock). `liveMode` is `PAPER` or `LIVE`. `liveEntries` is true only inside an armed, unlocked, unkilled hour. `ok: false` is HTTP 503.
 
 Logs must not contain the API secret. The live audit writer redacts keys whose names look like `api_key`, `secret`, `signature`, `password`, or `token`.
 

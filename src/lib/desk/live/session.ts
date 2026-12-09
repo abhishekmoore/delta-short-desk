@@ -1,4 +1,3 @@
-import { DELTA_INDIA_INR_PER_USD } from "./fx.ts";
 import { clientOrderId, entryOrder, flattenOrder, protectionOrder, stableStopClientId } from "./orders.ts";
 import { liveProductAllowed } from "./product.ts";
 import {
@@ -13,7 +12,11 @@ import {
   type RestingOrder,
 } from "./reconcile.ts";
 import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
-import { DAILY_LOSS_FRACTION, TRIAL_LOSS_CAP_INR, liveLeverage, measureDailyLoss, sizeIsolatedShort, vanillaOpenPnlInr } from "./size.ts";
+import { liveLeverage, measureDailyLoss, sizeIsolatedShort } from "./size.ts";
+import { classifyLedger, parseTransactionPage, LOSS_GUARD_UNAVAILABLE, type LedgerRow } from "./ledger.ts";
+import { inrMarkPnl } from "./accounting.ts";
+import { feeAndFundingUsable, sizingLimits, type LiveRiskPolicy } from "./risk-policy.ts";
+import { noteLossGuard } from "./guard-status.ts";
 import { coverLimitPrice, closeAlreadyWorking } from "./safety.ts";
 import { TRIAL_EXPIRED_ALERT } from "./gate.ts";
 import { selectInrFuturesWallet, type FuturesWallet } from "./wallet.ts";
@@ -86,6 +89,14 @@ export type LiveIntent = {
   holdLease?: () => Promise<boolean>;
   /** Outage path must pass "manual" so a missing stop price does not flatten. */
   onMissingStop?: "flatten" | "manual";
+  /** Null blocks new entries. It does not flatten and it does not skip stop management. */
+  riskPolicy?: LiveRiskPolicy | null;
+  /**
+   * Known streak of consecutive losing closes, newest first.
+   * Null or omitted means the streak cannot be measured. New entries are blocked.
+   * The streak does not flatten an open position.
+   */
+  consecutiveLosingCloses?: number | null;
   shortGeneration?: number | null;
   authorizePost?: (input: {
     role: "entry" | "stop" | "flat";
@@ -111,7 +122,7 @@ export type LiveReport = {
   fundingInr: number | null;
   openPnlInr: number | null;
   walletLossInr: number | null;
-  inrPerUsd: number;
+  inrPerUsd: number | null;
   marginMode: string | null;
   entryUsd: number | null;
   stopUsd: number | null;
@@ -162,33 +173,49 @@ function filledQty(order: unknown): number | "unknown" {
 function openLoss(
   positions: ExchangePosition[],
   armedAvailableInr: number,
-  fallbackContractValue: (position: ExchangePosition) => number | null = () => null,
+  inrPerUsd: number | null,
+  alertFrac: number | null,
+  knownContract: (position: ExchangePosition) => { quotingAsset: string; settlingAsset: string } | null,
+  contractValueFor: (position: ExchangePosition) => number | null,
 ): { value: number | null; alert: string | null } {
   const open = positions.filter((position) => position.size !== 0);
   if (open.length === 0) return { value: 0, alert: null };
   let sum = 0;
   for (const position of open) {
-    const pnl = vanillaOpenPnlInr({
+    const identified = knownContract(position);
+    const quotingAsset = position.quotingAsset ?? identified?.quotingAsset ?? null;
+    const settlingAsset = position.settlingAsset ?? identified?.settlingAsset ?? null;
+    const marked = inrMarkPnl({
       size: position.size,
-      contractValue: position.contractValue ?? fallbackContractValue(position),
-      entryUsd: position.entryPrice,
-      markUsd: position.markPrice,
+      contractValue: position.contractValue ?? contractValueFor(position),
+      entry: position.entryPrice,
+      mark: position.markPrice,
+      quotingAsset,
+      settlingAsset,
+      inrPerUsd,
+      positionRealizedPnl: position.realizedPnl,
+      positionUnrealizedPnl: position.unrealizedPnl,
     });
-    if (pnl == null) {
+    if (marked.inr == null) {
       return {
         value: null,
-        alert:
-          "UNMEASURED: open short is missing mark or contract value. Position realized_pnl and unrealized_pnl were not used. No new entry.",
+        alert: marked.reason ?? "UNMEASURED: open mark PnL is unavailable. Position pnl fields were not added. No new entry.",
       };
     }
-    sum += pnl;
+    sum += marked.inr;
   }
   const drawdown = Math.max(0, -sum);
-  const limit = armedAvailableInr * DAILY_LOSS_FRACTION;
-  if (armedAvailableInr > 0 && drawdown >= limit) {
+  if (
+    alertFrac != null &&
+    Number.isFinite(alertFrac) &&
+    alertFrac > 0 &&
+    armedAvailableInr > 0 &&
+    drawdown >= armedAvailableInr * alertFrac
+  ) {
+    const percent = (alertFrac * 100).toFixed(2);
     return {
       value: sum,
-      alert: `DAILY LOSS: computed open loss is ${drawdown.toFixed(2)} INR, at or past 3% of armed available. No new entry. This check does not force-close. The next cycle keeps managing the short.`,
+      alert: `DAILY LOSS: computed open loss is ${drawdown.toFixed(2)} INR, at or past ${percent}% of armed available. No new entry. This check does not force-close. The next cycle keeps managing the short.`,
     };
   }
   return { value: sum, alert: null };
@@ -265,7 +292,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       fundingInr: patch.fundingInr ?? null,
       openPnlInr: patch.openPnlInr !== undefined ? patch.openPnlInr : bookOpenPnl,
       walletLossInr: patch.walletLossInr !== undefined ? patch.walletLossInr : walletLossInr,
-      inrPerUsd: DELTA_INDIA_INR_PER_USD,
+      inrPerUsd: intent.riskPolicy?.inrPerUsd ?? null,
       marginMode: patch.marginMode ?? null,
       entryUsd: patch.entryUsd ?? intent.entryUsd,
       stopUsd: patch.stopUsd ?? intent.stopUsd,
@@ -279,8 +306,9 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     };
   };
 
-  const unknownBook = (error: string): LiveReport =>
-    report({
+  const unknownBook = (error: string): LiveReport => {
+    noteLossGuard("unavailable");
+    return report({
       status: "unconfirmed",
       error,
       alert: "CRITICAL: exchange positions are unknown. The book was not treated as flat. No order was sent.",
@@ -288,6 +316,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       positionSize: null,
       marginMode: null,
     });
+  };
 
   let positions: ExchangePosition[];
   try {
@@ -371,7 +400,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   let wallet: FuturesWallet | null = null;
   let walletError: string | null = null;
   try {
-    const selected = selectInrFuturesWallet(await call({ method: "GET", path: "/v2/wallet/balances" }));
+    const selected = selectInrFuturesWallet(await call({ method: "GET", path: "/v2/wallet/balances" }), intent.riskPolicy?.inrPerUsd ?? null);
     if ("error" in selected) walletError = selected.error;
     else wallet = selected;
   } catch (error) {
@@ -398,63 +427,93 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     marginError = walletError;
   }
   const availableInr = wallet?.available ?? null;
-  let cashflowError: string | null = null;
-  try {
-    const raw = await callRaw({
-      method: "GET",
-      path: "/v2/wallet/transactions",
-      query: `start_time=${Math.floor(intent.armedAt * 1000)}&end_time=${Math.floor(intent.now * 1000)}&page_size=100`,
-    });
-    const outer = raw && typeof raw === "object" ? raw as Record<string, unknown> : null;
-    const envelope = outer?.result && typeof outer.result === "object" && !Array.isArray(outer.result)
-      ? outer.result as Record<string, unknown>
-      : outer;
-    const rows = envelope && "result" in envelope ? envelope.result : null;
-    const meta = envelope?.meta && typeof envelope.meta === "object" ? envelope.meta as Record<string, unknown> : null;
-    if (!Array.isArray(rows) || !meta || (meta.after != null && meta.after !== "")) {
-      cashflowError = "Wallet transaction history is unreadable or paginated. Trial loss cannot be measured.";
-    } else {
-      const allowed = new Set([
-        "commission", "funding", "settlement", "liquidation_fee",
-        "commission_rebate", "trading_credits_paid",
-        "trading_fee_credits_paid_liquidation_fee", "fill_appropriation",
-      ]);
-      for (const row of rows) {
-        if (!row || typeof row !== "object" || Array.isArray(row)) {
-          cashflowError = "Wallet transaction history contains an unreadable row. Trial loss cannot be measured.";
-          break;
-        }
-        const kind = (row as Record<string, unknown>).transaction_type;
-        if (typeof kind !== "string" || !allowed.has(kind)) {
-          cashflowError = `External or unknown wallet cashflow (${String(kind ?? "missing type")}) occurred during the trial. Trial loss cannot be measured.`;
-          break;
-        }
+  const ledgerRows: LedgerRow[] = [];
+  let ledger: { complete: true; tradingInr: number; externalInr: number; signedSumInr: number } | { complete: false; reason: string } = {
+    complete: false,
+    reason: `Wallet transaction history could not be read. ${LOSS_GUARD_UNAVAILABLE}`,
+  };
+  if (!wallet) {
+    ledger = {
+      complete: false,
+      reason: `Wallet asset is unknown, so transaction amounts were not treated as INR. ${LOSS_GUARD_UNAVAILABLE}`,
+    };
+  } else try {
+    let after: string | null = null;
+    let settled = false;
+    for (let page = 0; page < 20; page += 1) {
+      const cursor = after ? `&after=${encodeURIComponent(after)}` : "";
+      const raw = await callRaw({
+        method: "GET",
+        path: "/v2/wallet/transactions",
+        query: `start_time=${Math.floor(intent.armedAt * 1000)}&end_time=${Math.floor(intent.now * 1000)}&page_size=100${cursor}`,
+      });
+      const parsed = parseTransactionPage(raw);
+      if (!parsed.ok) {
+        ledger = { complete: false, reason: parsed.reason };
+        settled = true;
+        break;
       }
+      ledgerRows.push(...parsed.rows);
+      if (!parsed.after) {
+        const classified = classifyLedger(ledgerRows, { asset: wallet.asset, assetId: wallet.assetId });
+        ledger = classified.complete ? classified : { complete: false, reason: classified.reason };
+        settled = true;
+        break;
+      }
+      after = parsed.after;
+    }
+    if (!settled) {
+      ledger = {
+        complete: false,
+        reason: `Wallet transaction history is still paginated after 20 pages. ${LOSS_GUARD_UNAVAILABLE}`,
+      };
     }
   } catch {
-    cashflowError = "Wallet transaction history could not be read. Trial loss cannot be measured.";
+    ledger = {
+      complete: false,
+      reason: `Wallet transaction history could not be read. ${LOSS_GUARD_UNAVAILABLE}`,
+    };
   }
-  const marked = openLoss(positions, intent.armedAvailableInr, (position) =>
-    intent.productId === position.productId && intent.symbol === position.symbol &&
-    intent.contractValue != null && intent.contractValue > 0
-      ? intent.contractValue
-      : null,
+  const policy = intent.riskPolicy ?? null;
+  const marked = openLoss(
+    positions,
+    intent.armedAvailableInr,
+    policy?.inrPerUsd ?? null,
+    policy?.openMarkAlertFrac ?? null,
+    (position) => {
+      const quoting = intent.quotingAsset.trim().toUpperCase();
+      const settling = intent.settlingAsset.trim().toUpperCase();
+      if (position.symbol !== intent.symbol || (quoting !== "USD" && quoting !== "INR") || quoting !== settling) return null;
+      return { quotingAsset: quoting, settlingAsset: settling };
+    },
+    (position) =>
+      intent.productId === position.productId && intent.symbol === position.symbol &&
+      intent.contractValue != null && intent.contractValue > 0
+        ? intent.contractValue
+        : null,
   );
   bookOpenPnl = marked.value;
+  const drawdownLossInr =
+    policy && Number.isFinite(intent.armedAvailableInr) && intent.armedAvailableInr > 0
+      ? intent.armedAvailableInr * policy.maxDrawdownFrac
+      : null;
   const loss = measureDailyLoss({
     armedAvailableInr: intent.armedAvailableInr,
     armedTotalInr: intent.armedTotalInr,
-    currentTotalInr: cashflowError == null ? wallet?.total ?? null : null,
+    currentTotalInr: wallet?.total ?? null,
     openPnlInr: marked.value,
+    ledger,
+    dailyLossInr: policy?.dailyLossInr ?? null,
+    drawdownLossInr,
   });
+  noteLossGuard(loss.guard);
   walletLossInr = loss.measured ? loss.lossInr : null;
-  const openLossAloneBreached = cashflowError != null && marked.value != null &&
-    Math.max(0, -marked.value) >= TRIAL_LOSS_CAP_INR - 1e-9;
-  const trialLossBreached = (loss.measured && loss.breached) || openLossAloneBreached;
-  if (cashflowError) bookAlert = cashflowError;
-  else if (marked.alert) bookAlert = marked.alert;
-  else if (loss.measured && loss.breached) {
-    bookAlert = `DAILY LOSS: INR wallet total is down ${loss.lossInr.toFixed(2)} since arm (limit ${loss.limitInr.toFixed(2)}). No new entry.`;
+  const trialLossBreached = loss.measured && loss.breached;
+  const openLossAloneBreached = loss.measured && loss.source === "open-mark" && loss.breached;
+  if (!loss.measured) bookAlert = loss.reason;
+  else if (marked.alert && !trialLossBreached) bookAlert = marked.alert;
+  else if (trialLossBreached) {
+    bookAlert = `Trial loss ${loss.lossInr.toFixed(2)} INR has reached the configured limit ${loss.limitInr.toFixed(2)} (${loss.source === "open-mark" ? "open mark only; the ledger did not confirm the wallet" : "trading ledger plus open mark"}). No new entry. A gap, a rejected close, or an unreadable book can lose more.`;
   }
   if (orderBook == null || !orderBook.ok || orderBook.truncated) {
     const open = positions.find((position) => position.size !== 0) ?? null;
@@ -826,13 +885,13 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     );
   }
 
-  if (trialLossBreached) {
+  if (trialLossBreached && loss.measured) {
     const open = positions.filter((position) => position.size !== 0);
     if (open.length > 0) {
       return flattenOpen(
         open,
         openLossAloneBreached
-          ? "Open-position mark loss alone reached the fixed 500 INR trial cap. Reduce-only closure was confirmed flat."
+          ? `Open-position mark loss alone reached the configured loss limit of ${loss.limitInr.toFixed(2)} INR. Reduce-only closure was confirmed flat.`
           : TRIAL_LOSS_CONFIRMED_FLAT,
       );
     }
@@ -907,7 +966,7 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   if (!loss.measured) {
     return report({
       status: "blocked",
-      error: cashflowError ?? loss.reason,
+      error: loss.reason,
       walletAvailableInr: availableInr,
       marginMode,
     });
@@ -915,7 +974,43 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
   if (loss.breached) {
     return report({
       status: "daily-loss",
-      error: `Trial loss ${loss.lossInr.toFixed(2)} INR has reached the fixed ${TRIAL_LOSS_CAP_INR} INR cap. No new entry.`,
+      error: `Trial loss ${loss.lossInr.toFixed(2)} INR has reached the configured ${loss.limitInr.toFixed(2)} INR limit. No new entry.`,
+      walletAvailableInr: availableInr,
+      marginMode,
+    });
+  }
+  if (
+    intent.consecutiveLosingCloses == null ||
+    !Number.isFinite(intent.consecutiveLosingCloses) ||
+    intent.consecutiveLosingCloses < 0
+  ) {
+    return report({
+      status: "blocked",
+      error: "Consecutive losses are unavailable. No new entry.",
+      walletAvailableInr: availableInr,
+      marginMode,
+    });
+  }
+  if (!policy) {
+    return report({
+      status: "blocked",
+      error: "Risk policy is not configured. No new entry.",
+      walletAvailableInr: availableInr,
+      marginMode,
+    });
+  }
+  if (intent.consecutiveLosingCloses >= policy.maxConsecutiveLosses) {
+    return report({
+      status: "blocked",
+      error: `Consecutive losses ${intent.consecutiveLosingCloses} reached the configured limit ${policy.maxConsecutiveLosses}. No new entry. The position was not flattened for the streak.`,
+      walletAvailableInr: availableInr,
+      marginMode,
+    });
+  }
+  if (positions.filter((position) => position.size !== 0).length >= policy.maxLivePositions) {
+    return report({
+      status: "blocked",
+      error: "Configured live position limit is already in use. No new entry.",
       walletAvailableInr: availableInr,
       marginMode,
     });
@@ -929,7 +1024,23 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     });
   }
 
-  const leverage = liveLeverage({ configuredCap: intent.configuredLeverageCap, exchangeCap: intent.exchangeLeverageCap });
+  const rates = feeAndFundingUsable(intent.feeRate, intent.fundingRate);
+  if (!rates.ok) {
+    return report({ status: "blocked", error: rates.reason, walletAvailableInr: availableInr, marginMode });
+  }
+  const leverage = liveLeverage({
+    configuredCap: intent.configuredLeverageCap,
+    exchangeCap: intent.exchangeLeverageCap,
+    ceiling: policy.leverageCap,
+  });
+  if (leverage == null) {
+    return report({
+      status: "blocked",
+      error: "Live leverage is not inside the configured ceiling. No order was sent.",
+      walletAvailableInr: availableInr,
+      marginMode,
+    });
+  }
   const sized = sizeIsolatedShort({
     availableInr: availableInr,
     armedAvailableInr: intent.armedAvailableInr,
@@ -942,7 +1053,8 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     minQty: intent.minQty,
     maxQty: intent.maxQty,
     riskApprovedQty: intent.riskApprovedQty,
-    remainingTrialInr: TRIAL_LOSS_CAP_INR - loss.lossInr,
+    remainingTrialInr: loss.limitInr - loss.lossInr,
+    limits: sizingLimits(policy),
   });
   if ("error" in sized) {
     return report({ status: "blocked", error: sized.error, walletAvailableInr: availableInr, marginMode });
@@ -1054,9 +1166,11 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
       entryPrice: exposure.entry ?? intent.entryUsd,
       markPrice: exposure.mark,
       contractValue: intent.contractValue,
-      realizedPnl: 0,
-      unrealizedPnl: 0,
-      realizedFunding: 0,
+      realizedPnl: null,
+      unrealizedPnl: null,
+      realizedFunding: null,
+      quotingAsset: null,
+      settlingAsset: null,
     };
     if (exposure.size > 0) {
       return report({
@@ -1173,9 +1287,11 @@ export async function runLiveSession(exchange: LiveExchange, intent: LiveIntent)
     entryPrice: exposure.entry ?? intent.entryUsd,
     markPrice: exposure.mark,
     contractValue: intent.contractValue,
-    realizedPnl: 0,
-    unrealizedPnl: 0,
-    realizedFunding: 0,
+    realizedPnl: null,
+    unrealizedPnl: null,
+    realizedFunding: null,
+    quotingAsset: intent.quotingAsset || null,
+    settlingAsset: intent.settlingAsset || null,
   };
   const outcome = await ensureStop(filled, intent.stopUsd);
   const protectedReport = await finishProtection(filled, outcome, "protected", {

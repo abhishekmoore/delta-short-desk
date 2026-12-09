@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { whenLiveLockIdle, withLiveLock } from "./live/lock.ts";
 import { stableStopClientId } from "./live/orders.ts";
+import { testingRiskPolicy } from "./live/testing-policy.ts";
 import {
   ENTRY_OUTCOME_UNKNOWN,
   FLATTEN_OUTCOME_UNKNOWN,
@@ -391,6 +392,8 @@ function intent(patch: Partial<LiveIntent> = {}): LiveIntent {
     maxQty: null,
     riskApproved: false,
     riskApprovedQty: 0,
+    riskPolicy: testingRiskPolicy(500, 85),
+    consecutiveLosingCloses: 0,
     ...patch,
   };
 }
@@ -999,6 +1002,7 @@ test("two simultaneous arm requests cannot both create a trial", async () => {
       saveTrial: store.saveTrial,
       auditLive: async () => undefined,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       probeAccount: async () => {
         probes += 1;
         if (probes === 1) {
@@ -1040,6 +1044,7 @@ test("arm is refused when the wallet total needed for the trial loss limit is mi
       saveTrial: store.saveTrial,
       auditLive: async () => undefined,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       probeAccount: async () => ({ ...goodProbe(), walletTotalInr: null }),
     };
     await assert.rejects(() => armLiveTrial(ARM_PHRASE, NOW, io), /Trial loss limit cannot be enforced/);
@@ -1058,6 +1063,7 @@ test("an armed trial is not overwritten by another arm", async () => {
       saveTrial: store.saveTrial,
       auditLive: async () => undefined,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       probeAccount: async () => {
         probes += 1;
         return goodProbe();
@@ -1084,6 +1090,7 @@ test("arm racing with kill cannot clear the kill latch", async () => {
       saveTrial: store.saveTrial,
       auditLive: async () => undefined,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       probeAccount: async () => {
         const current = store.read();
         if (current) store.write({ ...current, killedAt: NOW });
@@ -1124,6 +1131,7 @@ test("arm racing with return to paper cannot overwrite the release", async () =>
       saveTrial: store.saveTrial,
       auditLive: async () => undefined,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       readExchangeBook: async () => {
         bookReads += 1;
         return { sizes: [], orderBook: "empty" as const };
@@ -1200,6 +1208,7 @@ test("a lost or unavailable worker lease refuses arm, kill, and return to paper"
         saveTrial: store.saveTrial,
         auditLive: async () => undefined,
         panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
         renewAdminLease: async () => {
           renews += 1;
           return item.renew();
@@ -1237,6 +1246,7 @@ test("a lost or unavailable worker lease refuses arm, kill, and return to paper"
         saveTrial: store.saveTrial,
         auditLive: async () => undefined,
         panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
         renewAdminLease: async () => {
           checks += 1;
           return checks === 1;
@@ -1259,6 +1269,7 @@ test("an expired trial can still be armed from a read-only probe and a changed r
       saveTrial: store.saveTrial,
       auditLive: async () => undefined,
       panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
       exchange: {
         async call(input) {
           calls.push(input);
@@ -1295,6 +1306,7 @@ test("an expired trial can still be armed from a read-only probe and a changed r
         saveTrial: moved.saveTrial,
         auditLive: async () => undefined,
         panel: quietPanel,
+      riskPolicy: testingRiskPolicy(500, 85),
         probeAccount: async () => {
           const current = moved.read();
           if (current) moved.write({ ...current, armedAvailableInr: 999 });

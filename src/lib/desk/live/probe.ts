@@ -2,6 +2,7 @@ import { createDeltaExchange } from "./http.ts";
 import { ACCOUNT_MARGIN_PATH, ACCOUNT_PREFERENCES_PATH, marginModeFromSubaccounts } from "./margin.ts";
 import { INDIA_API_ORIGIN } from "./product.ts";
 import { accountReadyForNewEntry, readMarginedBook, readOrderBook } from "./reconcile.ts";
+import { readRiskPolicy } from "./risk-policy.ts";
 import { ORDER_LIST_QUERY, type LiveCall, type LiveExchange } from "./session.ts";
 import { selectInrFuturesWallet } from "./wallet.ts";
 
@@ -122,7 +123,8 @@ export async function probeAccount(exchange: LiveExchange, productId: number | n
   };
   const walletList = readEnvelopeList(await raw({ method: "GET", path: "/v2/wallet/balances" }), "Wallet");
   let walletError: string | null = null;
-  const wallet = walletList.ok ? selectInrFuturesWallet(walletList.rows) : null;
+  const policy = readRiskPolicy(process.env);
+  const wallet = walletList.ok ? selectInrFuturesWallet(walletList.rows, policy.ok ? policy.policy.inrPerUsd : null) : null;
   if (!walletList.ok) walletError = walletList.reason;
   else if (wallet && "error" in wallet) walletError = wallet.error;
   const walletRow = wallet && !("error" in wallet) ? wallet : null;
