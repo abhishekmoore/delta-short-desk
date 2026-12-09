@@ -3,7 +3,9 @@ import { test } from "node:test";
 import {
   HEARTBEAT_STALE_MS,
   IndiaMarketFeed,
+  TICK_STALE_MS,
   frameTimeMs,
+  marketSocketUrl,
   overlaySocketMarks,
   parseTickerFrame,
   reconnectDelayMs,
@@ -191,4 +193,55 @@ test("named symbols replace an empty subscription and an unchanged list does not
   feed.setSymbols(["ETHUSD", "BTCUSD"]);
   assert.equal(sockets[0]?.sent.length, count);
   feed.stop();
+});
+
+test("an open socket is live only after a fresh tick, and a stale tick is not live", () => {
+  const sockets: FakeSocket[] = [];
+  let now = 1_700_000_000_000;
+  const feed = new IndiaMarketFeed({
+    symbols: ["BTCUSD"],
+    now: () => now,
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    schedule: () => () => undefined,
+  });
+  feed.start();
+  sockets[0]?.emitOpen();
+  assert.equal(feed.status().state, "connecting");
+  assert.equal(feed.status().lastTickAt, null);
+  sockets[0]?.emitMessage(
+    JSON.stringify({
+      type: "ticker",
+      ts: now * 1000,
+      d: [{ s: "BTCUSD", m: "100", q: ["100.1", "1", "99.9", "1"] }],
+    }),
+  );
+  sockets[0]?.emitMessage(JSON.stringify({ type: "heartbeat" }));
+  assert.equal(feed.status().state, "live");
+  assert.equal(feed.status().lastTickAt, now);
+  now += TICK_STALE_MS + 1;
+  assert.equal(feed.status().state, "stale");
+  assert.equal(feed.status().usingRestFallback, true);
+  assert.equal(socketTickerFallback(now, feed).length, 0);
+  assert.equal(
+    overlaySocketMarks([{ symbol: "BTCUSD", mark_price: "1", timestamp: 1 }], now, feed)[0]?.mark_price,
+    "1",
+  );
+  sockets[0]?.close();
+  assert.equal(feed.status().state, "down");
+  feed.stop();
+});
+
+test("the market socket override accepts a local ws url and rejects credentials and other schemes", () => {
+  assert.equal(marketSocketUrl({}), "wss://public-socket.india.delta.exchange");
+  assert.equal(marketSocketUrl({ SHORTLINE_MARKET_WS: "ws://127.0.0.1:9/feed" }), "ws://127.0.0.1:9/feed");
+  assert.equal(marketSocketUrl({ SHORTLINE_MARKET_WS: "http://127.0.0.1:9/" }), "wss://public-socket.india.delta.exchange");
+  assert.equal(
+    marketSocketUrl({ SHORTLINE_MARKET_WS: "wss://user:secret@example.test/socket" }),
+    "wss://public-socket.india.delta.exchange",
+  );
+  assert.equal(marketSocketUrl({ SHORTLINE_MARKET_WS: "not a url" }), "wss://public-socket.india.delta.exchange");
 });

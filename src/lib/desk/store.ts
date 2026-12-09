@@ -2,6 +2,7 @@ import { getSql, type Sql } from "@/lib/db";
 import { freshAccount } from "./paper.ts";
 import type { Book } from "./orchestrate.ts";
 import { emptyRuntime } from "./health.ts";
+import type { MarketPublicationRow } from "./market/publish.ts";
 import type { Account, DeskView, PaperPosition, QueuedProposal, RuntimeSnapshot, TokenProfile } from "./types.ts";
 
 function asJson<T>(value: unknown): T {
@@ -220,6 +221,44 @@ export async function loadRuntime(sql?: Sql): Promise<RuntimeSnapshot> {
     detail: row.detail,
     owner: row.owner,
   };
+}
+
+export async function loadMarketPublication(sql?: Sql): Promise<MarketPublicationRow | null> {
+  const db = sql ?? (await getSql());
+  const rows = await db.query<{
+    market_state: string | null;
+    market_tick_at: string | Date | null;
+    market_error: string | null;
+    market_reported_at: string | Date | null;
+  }>(
+    "select market_state, market_tick_at, market_error, market_reported_at from desk_runtime where id = 'primary'",
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    state: row.market_state,
+    tickAt: iso(row.market_tick_at),
+    error: row.market_error,
+    reportedAt: iso(row.market_reported_at),
+  };
+}
+
+export async function writeMarketPublication(
+  row: { state: string; tickAt: string | null; error: string | null },
+  sql?: Sql,
+): Promise<void> {
+  const db = sql ?? (await getSql());
+  await db.query(
+    `insert into desk_runtime (
+       id, recovery_ok, entries_blocked, cycle_status, market_state, market_tick_at, market_error, market_reported_at
+     ) values ('primary', false, true, 'starting', $1, $2, $3, now())
+     on conflict (id) do update set
+       market_state = excluded.market_state,
+       market_tick_at = excluded.market_tick_at,
+       market_error = excluded.market_error,
+       market_reported_at = now()`,
+    [row.state, row.tickAt, row.error],
+  );
 }
 
 export type LeaseClaim = { granted: true; epoch: number } | { granted: false; epoch: null };

@@ -65,6 +65,7 @@ test("the auth schema is applied with the desk migrations", () => {
     { name: "0004_shortline_live.sql", path: "0004_shortline_live.sql" },
     { name: "0005_shortline_live_total.sql", path: "0005_shortline_live_total.sql" },
     { name: "0006_shortline_lease_epoch.sql", path: "0006_shortline_lease_epoch.sql" },
+    { name: "0007_shortline_market_status.sql", path: "0007_shortline_market_status.sql" },
   ]);
   assert.ok(readdirSync(join(migrationsDir, "auth")).includes("0001_auth.sql"));
   assert.equal(readdirSync(migrationsDir).includes("0001_auth.sql"), true);

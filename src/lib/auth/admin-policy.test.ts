@@ -430,6 +430,67 @@ describe("public health", () => {
     assert.equal(advertised.liveTradingEnabled, false);
     assert.equal(advertised.paper, true);
     assert.match(advertised.reasons.join(" "), /LIVE_TRADING_ENABLED was ignored/);
+
+    const deployed = "48e527320f7b7698d384a22893396cd9c3ab2bf5";
+    const paperReady = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: false,
+      runtimeEntriesBlocked: false,
+      liveMode: "PAPER",
+      liveEntries: false,
+      execution: "paper",
+      marketData: "live",
+      marketFresh: true,
+      marketTickAt: "2026-12-09T12:00:00.000Z",
+      lossGuard: "active",
+      trial: "released",
+      commit: deployed,
+      reasons: ["Paper mode. No live trial is armed."],
+    });
+    assert.equal(paperReady.lossGuard, "unknown");
+    assert.equal(paperReady.lossGuardEvaluation, "not_evaluated_paper_mode");
+    assert.equal(paperReady.liveEntryEligible, false);
+    assert.equal(paperReady.commit, deployed);
+    assert.match(paperReady.entryBlockReasons.join(" "), /Paper mode/);
+
+    const down = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: false,
+      runtimeEntriesBlocked: false,
+      liveMode: "LIVE",
+      liveEntries: true,
+      execution: "live-trial",
+      marketData: "down",
+      marketFresh: false,
+      lossGuard: "active",
+      trial: "armed",
+      commit: "not a sha",
+      reasons: [],
+    });
+    assert.equal(down.liveEntryEligible, false);
+    assert.equal(down.commit, null);
+    assert.match(down.entryBlockReasons.join(" "), /Market data is down/);
+
+    const eligible = toPublicHealth({
+      ok: true,
+      stale: false,
+      entriesBlocked: false,
+      runtimeEntriesBlocked: false,
+      liveMode: "LIVE",
+      liveEntries: true,
+      execution: "live-trial",
+      marketData: "live",
+      marketFresh: true,
+      marketTickAt: "2026-12-09T12:00:00.000Z",
+      lossGuard: "active",
+      trial: "armed",
+      commit: deployed,
+      reasons: [],
+    });
+    assert.equal(eligible.liveEntryEligible, true);
+    assert.equal(eligible.liveTradingEnabled, false);
   });
 });
 
@@ -468,8 +529,10 @@ describe("wiring", () => {
     const source = readFileSync(new URL("../../routes/api/health.ts", import.meta.url), "utf8");
     assert.match(source, /toPublicHealth/);
     assert.match(source, /gate\.reasons/);
-    assert.match(source, /marketFeedStatus/);
-    assert.match(source, /readLossGuard/);
+    assert.match(source, /loadMarketPublication/);
+    assert.match(source, /observePublishedMarket/);
+    assert.doesNotMatch(source, /marketFeedStatus/);
+    assert.match(source, /gate\.manageExchange \? readLossGuard\(\) : "unknown"/);
     assert.match(source, /trialPhase/);
     assert.match(source, /liveTradingEnabled: config\.liveTradingEnabled/);
     assert.doesNotMatch(source, /paper:\s*true/);

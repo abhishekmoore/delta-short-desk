@@ -403,6 +403,34 @@ export function sanitizePublicText(text: string): string {
   return cleaned.trim() || "Health check failed.";
 }
 
+export type MarketDataState = "down" | "connecting" | "live" | "stale";
+export type LossGuardPublic = "active" | "unavailable" | "unknown";
+
+/**
+ * Live-entry approval is separate from the stored runtime flag.
+ * Paper mode is never eligible. A down or stale market is never eligible.
+ * An unevaluated or unavailable loss guard is never eligible.
+ */
+export function entryReadiness(input: {
+  liveMode: "PAPER" | "LIVE";
+  liveEntries: boolean;
+  runtimeEntriesBlocked: boolean;
+  marketData: MarketDataState;
+  lossGuard: LossGuardPublic;
+}): { liveEntryEligible: boolean; entryBlockReasons: string[] } {
+  const reasons: string[] = [];
+  if (input.liveMode !== "LIVE") reasons.push("Paper mode. Live entries are not eligible.");
+  if (input.liveEntries !== true) reasons.push("The trial gate does not allow a live entry.");
+  if (input.runtimeEntriesBlocked) reasons.push("The stored runtime flag blocks new entries.");
+  if (input.marketData !== "live") {
+    reasons.push(`Market data is ${input.marketData}. A live entry is not approved.`);
+  }
+  if (input.lossGuard !== "active") {
+    reasons.push("The loss guard is not active. A live entry is not approved.");
+  }
+  return { liveEntryEligible: reasons.length === 0, entryBlockReasons: reasons };
+}
+
 export function toPublicHealth(input: {
   ok: boolean;
   stale: boolean;
@@ -411,13 +439,17 @@ export function toPublicHealth(input: {
   liveEntries: boolean;
   reasons: string[];
   execution?: "paper" | "live-trial";
-  marketData?: "down" | "connecting" | "live" | "stale";
-  lossGuard?: "active" | "unavailable" | "unknown";
+  marketData?: MarketDataState;
+  marketTickAt?: string | null;
+  marketError?: string | null;
+  marketFresh?: boolean;
+  lossGuard?: LossGuardPublic;
   kill?: boolean;
   trial?: "none" | "armed" | "killed" | "expired" | "released";
   /** Resolved live-trading lock. Omitted callers stay false. */
   liveTradingEnabled?: boolean;
   commit?: string | null;
+  runtimeEntriesBlocked?: boolean;
 }) {
   const execution = input.execution ?? (input.liveMode === "LIVE" ? "live-trial" : "paper");
   const paper = input.liveMode === "PAPER" && execution !== "live-trial";
@@ -429,6 +461,24 @@ export function toPublicHealth(input: {
   if (input.liveTradingEnabled === true) {
     reasons.push("LIVE_TRADING_ENABLED was ignored. Live trading stays off.");
   }
+  const marketData = input.marketData ?? "down";
+  const lossGuard = input.liveMode === "PAPER" ? "unknown" : (input.lossGuard ?? "unknown");
+  const runtimeEntriesBlocked = input.runtimeEntriesBlocked ?? input.entriesBlocked;
+  const readiness = entryReadiness({
+    liveMode: input.liveMode,
+    liveEntries: input.liveEntries,
+    runtimeEntriesBlocked,
+    marketData,
+    lossGuard,
+  });
+  const entryBlockReasons = [...readiness.entryBlockReasons];
+  let liveEntryEligible = readiness.liveEntryEligible;
+  if (liveEntryEligible && input.marketFresh !== true) {
+    liveEntryEligible = false;
+    entryBlockReasons.push("Market data is not a fresh tick. A live entry is not approved.");
+  }
+  const tick = input.marketTickAt && Number.isFinite(Date.parse(input.marketTickAt)) ? new Date(input.marketTickAt).toISOString() : null;
+  const marketError = input.marketError ? sanitizePublicText(input.marketError) : null;
   return {
     ok: input.ok,
     paper,
@@ -436,13 +486,20 @@ export function toPublicHealth(input: {
     liveMode: input.liveMode,
     liveEntries: input.liveEntries,
     execution,
-    marketData: input.marketData ?? "down",
-    lossGuard: input.lossGuard ?? "unknown",
+    marketData,
+    marketTickAt: tick,
+    marketError: marketError === "Health check failed." ? "Market socket failed. No order was sent." : marketError,
+    marketFresh: marketData === "live" && input.marketFresh === true,
+    lossGuard,
+    lossGuardEvaluation: input.liveMode === "PAPER" ? ("not_evaluated_paper_mode" as const) : ("evaluated" as const),
     kill: input.kill === true,
     trial: input.trial ?? "none",
     service: "shortline" as const,
     stale: input.stale,
     entriesBlocked: input.entriesBlocked,
+    runtimeEntriesBlocked,
+    liveEntryEligible,
+    entryBlockReasons: entryBlockReasons.map(sanitizePublicText),
     commit,
     reasons,
   };

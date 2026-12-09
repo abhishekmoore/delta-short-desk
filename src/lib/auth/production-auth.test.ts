@@ -126,7 +126,11 @@ describe("existing production database", () => {
       "0004_shortline_live.sql",
       "0005_shortline_live_total.sql",
     ]);
-    assert.deepEqual(pending.map((item) => item.name), ["0001_auth.sql", "0006_shortline_lease_epoch.sql"]);
+    assert.deepEqual(pending.map((item) => item.name), [
+      "0001_auth.sql",
+      "0006_shortline_lease_epoch.sql",
+      "0007_shortline_market_status.sql",
+    ]);
 
     const adapter = {
       query: (text: string, params?: unknown[]) => db.query(text, params),
@@ -139,14 +143,27 @@ describe("existing production database", () => {
         }),
     };
     const first = await applyPendingMigrations(migrationsDir, adapter);
-    assert.deepEqual(first, ["0001_auth.sql", "0006_shortline_lease_epoch.sql"]);
+    assert.deepEqual(first, [
+      "0001_auth.sql",
+      "0006_shortline_lease_epoch.sql",
+      "0007_shortline_market_status.sql",
+    ]);
     const migrated = await snapshot(db);
     assert.deepEqual(
       migrated.map((entry) =>
         entry.table === "desk_runtime"
           ? {
               ...entry,
-              rows: (entry.rows as Record<string, unknown>[]).map(({ lease_epoch: _epoch, ...row }) => row),
+              rows: (entry.rows as Record<string, unknown>[]).map(
+                ({
+                  lease_epoch: _epoch,
+                  market_state: _state,
+                  market_tick_at: _tick,
+                  market_error: _error,
+                  market_reported_at: _reported,
+                  ...row
+                }) => row,
+              ),
             }
           : entry,
       ),
@@ -154,6 +171,10 @@ describe("existing production database", () => {
     );
     const runtime = (migrated.find((entry) => entry.table === "desk_runtime")?.rows as Record<string, unknown>[] | undefined)?.[0];
     assert.equal(Number(runtime?.lease_epoch), 0);
+    assert.equal(runtime?.market_state, null);
+    assert.equal(runtime?.market_tick_at, null);
+    assert.equal(runtime?.market_error, null);
+    assert.equal(runtime?.market_reported_at, null);
     const second = await applyPendingMigrations(migrationsDir, adapter);
     assert.deepEqual(second, []);
     await db.exec(authSql);
