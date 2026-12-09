@@ -8,9 +8,12 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : v == null ? "" : String(v);
 }
 
+const HARD_EXCLUDED = new Set(["BTCUSD", "ETHUSD"]);
+
 /**
  * Eligible set = live Delta perpetual contracts that clear liquidity, spread,
- * and freshness checks. There is no symbol whitelist and no BTC/ETH dependency.
+ * and freshness checks. BTCUSD and ETHUSD are hard-excluded.
+ * There is no symbol whitelist.
  */
 export function selectUniverse(
   raw: RawTicker[],
@@ -24,6 +27,13 @@ export function selectUniverse(
   for (const row of raw) {
     const symbol = str(row.symbol).toUpperCase();
     if (!symbol) continue;
+
+    // Hard exclusion per live-only specification
+    if (HARD_EXCLUDED.has(symbol)) {
+      excluded.push({ symbol, reason: "hard excluded (BTCUSD/ETHUSD)" });
+      continue;
+    }
+
     const contract = str(row.contract_type);
     if (contract !== "perpetual_futures") {
       excluded.push({ symbol, reason: `not a perpetual (${contract || "unknown"})` });
