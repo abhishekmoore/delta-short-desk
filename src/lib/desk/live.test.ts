@@ -39,8 +39,10 @@ function pendingStop(size: number, patch: Record<string, unknown> = {}) {
     product_id: 27,
     client_order_id: stableStopClientId("current", 27, 1),
     stop_order_type: "stop_loss_order",
-    stop_price: "11",
+    stop_price: String(patch.stop_price ?? "11"),
     stop_trigger_method: "mark_price",
+    order_type: "limit_order",
+    limit_price: String(Number(patch.stop_price ?? "11") * 1.0005),
     reduce_only: "true",
     side: "buy",
     size,
@@ -328,13 +330,15 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
         stopOrderType: "stop_loss_order",
         stopPrice: 11,
         stopTriggerMethod: "mark_price",
+        orderType: "limit_order",
+        limitPrice: 11.0055,
         reduceOnly: true,
         side: "buy",
         size: 4,
         state: "pending",
       },
       { productId: 27, size: -4 },
-      { clientOrderId: "expected-stop", stopPrice: 11 },
+      { clientOrderId: "expected-stop", stopPrice: 11, limitPrice: 11.0055 },
     ),
     true,
   );
@@ -347,22 +351,24 @@ test("order payloads match the documented limit, stop, reduce-only, and IOC fiel
         stopOrderType: "stop_loss_order",
         stopPrice: 11,
         stopTriggerMethod: "mark_price",
+        orderType: "limit_order",
+        limitPrice: 11.0055,
         reduceOnly: true,
         side: "buy",
         size: 4,
         state: "",
       },
       { productId: 27, size: -4 },
-      { clientOrderId: "expected-stop", stopPrice: 11 },
+      { clientOrderId: "expected-stop", stopPrice: 11, limitPrice: 11.0055 },
     ),
     false,
   );
   const expectedPosition = { productId: 27, size: -4 };
-  const expectedStop = { clientOrderId: "expected-stop", stopPrice: 11 };
+  const expectedStop = { clientOrderId: "expected-stop", stopPrice: 11, limitPrice: 11.0055 };
   const staleStop = {
     id: 2, clientOrderId: "old-generation", productId: 27,
     stopOrderType: "stop_loss_order", stopPrice: 11, stopTriggerMethod: "mark_price",
-    reduceOnly: true, side: "buy", size: 4, state: "pending",
+    orderType: "limit_order", limitPrice: 11.0055, reduceOnly: true, side: "buy", size: 4, state: "pending",
   };
   const wrongPriceStop = { ...staleStop, clientOrderId: "expected-stop", stopPrice: 10.5 };
   const currentStop = { ...staleStop, clientOrderId: "expected-stop" };
